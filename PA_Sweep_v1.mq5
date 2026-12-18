@@ -1,0 +1,768 @@
+#property strict
+#property version   "1.00"
+#property description "Experimental PA-Sweep v1. Closed-candle sweep and MSS EA."
+
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+enum ENUM_PA_DIRECTION { PA_BUY=0, PA_SELL=1 };
+enum ENUM_EXEC_STATE { EXEC_NONE=0, EXEC_READY=1, EXEC_SUBMITTING=2, EXEC_UNCERTAIN=3 };
+
+input bool   InpEnableTrading=false;       // Explicitly enable for tester/demo/live
+input bool   InpAllowBuy=true;
+input bool   InpAllowSell=true;
+input long   InpMagic=251501;
+input int    InpSwingStrength=3;
+input int    InpSetupExpiryBars=12;
+input double InpRiskPercent=0.25;
+input double InpRewardRisk=1.5;            // Compare 1.5 and 2.0 in separate tests
+input int    InpATRPeriod=14;
+input double InpATRBuffer=0.10;
+input double InpMaxDailyLossPercent=1.0;   // 0 disables
+input double InpMaxDrawdownPercent=10.0;   // Persistent equity peak; 0 disables
+input int    InpMaxSpreadPoints=0;         // 0 uses per-asset default
+input int    InpDeviationPoints=20;
+input double InpEstimatedCommissionPerLot=0.0; // Round-turn account-currency estimate; configure broker cost before testing
+input bool   InpBlockForeignPositions=true; // Include manual/other-EA positions on this symbol
+input int    InpMaxExecutionAttempts=3;     // Bounded signal execution attempts
+input int    InpRetryIntervalSeconds=30;
+input int    InpExecutionWindowMinutes=5;
+input int    InpMaxRecoveryBars=1000;        // Maximum closed M15 candles replayed after restart
+input bool   InpUseTradingHours=false;
+input int    InpStartHour=0;
+input int    InpEndHour=24;
+
+// Independent defaults; override only after checking the broker's symbol specs.
+input int    InpXAU_MaxSpreadPoints=80;
+input int    InpBTC_MaxSpreadPoints=2500;
+input int    InpXAU_DeviationPoints=20;
+input int    InpBTC_DeviationPoints=100;
+input double InpXAU_RiskPercent=0.25;
+input double InpBTC_RiskPercent=0.25;
+input double InpXAU_ATRBuffer=0.10;
+input double InpBTC_ATRBuffer=0.10;
+
+struct SetupState {
+   bool active;
+   ENUM_PA_DIRECTION direction;
+   double sweep_extreme;
+   double break_level;
+   datetime sweep_time;
+   datetime break_time;
+   int age;
+   bool mss_confirmed;
+   datetime signal_time;
+   ENUM_EXEC_STATE execution_state;
+   int attempt_count;
+   datetime next_attempt_time;
+   datetime execution_deadline;
+   datetime request_time;
+   ulong order_ticket;
+};
+SetupState setup;
+datetime last_m15_bar=0;
+datetime last_consumed_signal=0;
+datetime last_processed_m15=0;
+double peak_equity=0;
+int atr_handle=INVALID_HANDLE;
+string state_prefix;
+string daily_base_key;
+string daily_date_key;
+string daily_marker_key;
+string daily_recovery_lock_key;
+int active_state_slot=-1;
+long state_generation=0;
+bool persistence_ready=true;
+bool daily_first_run_allowed=false;
+bool recovery_pending=true;
+bool identity_valid=true;
+bool peak_state_valid=true;
+
+double EffectiveRiskPercent() {
+   if(StringFind(_Symbol,"XAU")>=0) return InpXAU_RiskPercent;
+   if(StringFind(_Symbol,"BTC")>=0) return InpBTC_RiskPercent;
+   return InpRiskPercent;
+}
+double EffectiveATRBuffer() {
+   if(StringFind(_Symbol,"XAU")>=0) return InpXAU_ATRBuffer;
+   if(StringFind(_Symbol,"BTC")>=0) return InpBTC_ATRBuffer;
+   return InpATRBuffer;
+}
+
+int EffectiveSpreadLimit() {
+   if(InpMaxSpreadPoints>0) return InpMaxSpreadPoints;
+   if(StringFind(_Symbol,"XAU")>=0) return InpXAU_MaxSpreadPoints;
+   if(StringFind(_Symbol,"BTC")>=0) return InpBTC_MaxSpreadPoints;
+   return 50;
+}
+int EffectiveDeviation() {
+   if(StringFind(_Symbol,"XAU")>=0) return InpXAU_DeviationPoints;
+   if(StringFind(_Symbol,"BTC")>=0) return InpBTC_DeviationPoints;
+   return InpDeviationPoints;
+}
+
+bool NewBar(ENUM_TIMEFRAMES tf,datetime &stamp) {
+   datetime t[1]; if(CopyTime(_Symbol,tf,0,1,t)!=1) return false;
+   if(t[0]==stamp) return false; stamp=t[0]; return true;
+}
+
+bool IsSwingHigh(const MqlRates &r[],int i,int strength) {
+   for(int k=1;k<=strength;k++) if(r[i].high<=r[i-k].high || r[i].high<r[i+k].high) return false;
+   return true;
+}
+bool IsSwingLow(const MqlRates &r[],int i,int strength) {
+   for(int k=1;k<=strength;k++) if(r[i].low>=r[i-k].low || r[i].low>r[i+k].low) return false;
+   return true;
+}
+
+// Returns the latest two confirmed pivots, ordered newest first in series arrays.
+int GetPivots(ENUM_TIMEFRAMES tf,bool highs,double &newest,double &previous,int min_shift=1,int start_shift=0) {
+   MqlRates r[]; ArraySetAsSeries(r,true);
+   int need=300; int n=CopyRates(_Symbol,tf,start_shift,need,r);
+   if(n<2*InpSwingStrength+10) return 0;
+   int found=0;
+   for(int i=InpSwingStrength+min_shift;i<n-InpSwingStrength;i++) {
+      bool yes=highs?IsSwingHigh(r,i,InpSwingStrength):IsSwingLow(r,i,InpSwingStrength);
+      if(!yes) continue;
+      if(found==0) { newest=highs?r[i].high:r[i].low; found=1; }
+      else { previous=highs?r[i].high:r[i].low; return 2; }
+   }
+   return found;
+}
+
+bool GetLatestPivot(ENUM_TIMEFRAMES tf,bool highs,int min_shift,double &price,datetime &pivot_time,int start_shift=0) {
+   MqlRates r[]; ArraySetAsSeries(r,true);
+   int n=CopyRates(_Symbol,tf,start_shift,300,r);
+   if(n<2*InpSwingStrength+10) return false;
+   for(int i=InpSwingStrength+min_shift;i<n-InpSwingStrength;i++) {
+      bool yes=highs?IsSwingHigh(r,i,InpSwingStrength):IsSwingLow(r,i,InpSwingStrength);
+      if(yes) { price=highs?r[i].high:r[i].low; pivot_time=r[i].time; return true; }
+   }
+   return false;
+}
+
+string SlotKey(int slot,string field) { return state_prefix+field+IntegerToString(slot); }
+string StateKey(string suffix) { return state_prefix+suffix; }
+
+bool ReadGV(string key,double &value) {
+   if(!GlobalVariableCheck(key)) return false;
+   value=GlobalVariableGet(key);
+   return MathIsValidNumber(value);
+}
+bool WriteGV(string key,double value) {
+   if(!MathIsValidNumber(value)) return false;
+   return GlobalVariableSet(key,value)>0;
+}
+
+bool ReadStateSlot(int slot,long &generation) {
+   double v,g,a,d,p,l,t,b,n,m,s,e,q,y,z,u,o,c,r;
+   if(!ReadGV(SlotKey(slot,"V"),v) || v!=1.0 || !ReadGV(SlotKey(slot,"G"),g)) return false;
+   if(g<1 || g>9007199254740991.0 || g!=MathFloor(g)) return false;
+   generation=(long)g;
+   if(!ReadGV(SlotKey(slot,"A"),a) || !ReadGV(SlotKey(slot,"D"),d) || !ReadGV(SlotKey(slot,"P"),p) || !ReadGV(SlotKey(slot,"L"),l) || !ReadGV(SlotKey(slot,"T"),t) || !ReadGV(SlotKey(slot,"B"),b) || !ReadGV(SlotKey(slot,"N"),n) || !ReadGV(SlotKey(slot,"M"),m) || !ReadGV(SlotKey(slot,"S"),s) || !ReadGV(SlotKey(slot,"E"),e) || !ReadGV(SlotKey(slot,"Q"),q) || !ReadGV(SlotKey(slot,"Y"),y) || !ReadGV(SlotKey(slot,"Z"),z) || !ReadGV(SlotKey(slot,"U"),u) || !ReadGV(SlotKey(slot,"O"),o) || !ReadGV(SlotKey(slot,"C"),c) || !ReadGV(SlotKey(slot,"R"),r)) return false;
+   if(generation<1 || g!=(double)generation || generation>9007199254740991 || a<0 || a>1 || (int)d<PA_BUY || (int)d>PA_SELL || d!=(double)(int)d || p<0 || l<0 || t<0 || t!=(double)(long)t || b<0 || b!=(double)(long)b || n<0 || n>InpSetupExpiryBars+1 || n!=(double)(int)n || m<0 || m>1 || s<0 || s!=(double)(long)s || e<EXEC_NONE || e>EXEC_UNCERTAIN || e!=(double)(int)e || q<0 || q>InpMaxExecutionAttempts || q!=(double)(int)q || y<0 || y!=(double)(long)y || z<0 || z!=(double)(long)z || u<0 || u!=(double)(long)u || o<0 || o>9007199254740991.0 || o!=(double)(ulong)o || c<0 || c!=(double)(long)c || r<0 || r!=(double)(long)r) return false;
+   if(a>0.5 && (p<=0 || l<=0 || t<=0 || b<=0 || b>=t)) return false;
+   if(a>0.5 && (r<t || (m<0.5 && e!=EXEC_NONE))) return false;
+   if(m>0.5 && (a<0.5 || s<=0 || e==EXEC_NONE || z<=0 || (e>=EXEC_SUBMITTING && u<=0))) return false;
+   if(m>0.5 && (s<=t || s<=b || s>r || c>=s || z<s)) return false;
+   if(c>r) return false;
+   setup.active=(a>0.5); setup.direction=(ENUM_PA_DIRECTION)(int)d;
+   setup.sweep_extreme=p; setup.break_level=l; setup.sweep_time=(datetime)t; setup.break_time=(datetime)b; setup.age=(int)n;
+   setup.mss_confirmed=(m>0.5); setup.signal_time=(datetime)s; setup.execution_state=(ENUM_EXEC_STATE)(int)e;
+   setup.attempt_count=(int)q; setup.next_attempt_time=(datetime)y; setup.execution_deadline=(datetime)z;
+   setup.request_time=(datetime)u; setup.order_ticket=(ulong)o; last_consumed_signal=(datetime)c; last_processed_m15=(datetime)r;
+   return true;
+}
+
+bool SaveSetupState() {
+   int slot=(active_state_slot==0?1:0);
+   if(!WriteGV(SlotKey(slot,"V"),0.0)) { persistence_ready=false; Print("PA-Sweep: cannot invalidate inactive state slot; persistence blocked."); return false; }
+   long next_generation=state_generation+1;
+   bool ok=true;
+   ok=WriteGV(SlotKey(slot,"G"),(double)next_generation) && ok;
+   ok=WriteGV(SlotKey(slot,"A"),setup.active?1.0:0.0) && ok;
+   ok=WriteGV(SlotKey(slot,"D"),(double)setup.direction) && ok;
+   ok=WriteGV(SlotKey(slot,"P"),setup.sweep_extreme) && ok;
+   ok=WriteGV(SlotKey(slot,"L"),setup.break_level) && ok;
+   ok=WriteGV(SlotKey(slot,"T"),(double)setup.sweep_time) && ok;
+   ok=WriteGV(SlotKey(slot,"B"),(double)setup.break_time) && ok;
+   ok=WriteGV(SlotKey(slot,"N"),(double)setup.age) && ok;
+   ok=WriteGV(SlotKey(slot,"M"),setup.mss_confirmed?1.0:0.0) && ok;
+   ok=WriteGV(SlotKey(slot,"S"),(double)setup.signal_time) && ok;
+   ok=WriteGV(SlotKey(slot,"E"),(double)setup.execution_state) && ok;
+   ok=WriteGV(SlotKey(slot,"Q"),(double)setup.attempt_count) && ok;
+   ok=WriteGV(SlotKey(slot,"Y"),(double)setup.next_attempt_time) && ok;
+   ok=WriteGV(SlotKey(slot,"Z"),(double)setup.execution_deadline) && ok;
+   ok=WriteGV(SlotKey(slot,"U"),(double)setup.request_time) && ok;
+   ok=WriteGV(SlotKey(slot,"O"),(double)setup.order_ticket) && ok;
+   ok=WriteGV(SlotKey(slot,"C"),(double)last_consumed_signal) && ok;
+   ok=WriteGV(SlotKey(slot,"R"),(double)last_processed_m15) && ok;
+   if(!ok || !WriteGV(SlotKey(slot,"V"),1.0)) {
+      persistence_ready=false; Print("PA-Sweep: state snapshot write failed; new orders blocked."); return false;
+   }
+   GlobalVariablesFlush(); active_state_slot=slot; state_generation=next_generation;
+   persistence_ready=(identity_valid && peak_state_valid);
+   return true;
+}
+
+bool LoadSetupState(bool &state_found) {
+   long g0=0,g1=0; bool valid0=ReadStateSlot(0,g0), valid1=ReadStateSlot(1,g1);
+   state_found=GlobalVariableCheck(SlotKey(0,"V")) || GlobalVariableCheck(SlotKey(1,"V"));
+   if(!valid0 && !valid1) {
+      if(state_found) { persistence_ready=false; Print("PA-Sweep: no valid state snapshot; existing state is corrupt. New orders blocked pending safe reinitialization."); return false; }
+      return false;
+   }
+   // ReadStateSlot loads into globals. Re-read the selected slot after selecting generation.
+   int selected=(valid1 && (!valid0 || g1>g0)?1:0); long selected_generation=0;
+   if(!ReadStateSlot(selected,selected_generation)) { persistence_ready=false; Print("PA-Sweep: selected state snapshot failed validation; new orders blocked."); return false; }
+   active_state_slot=selected; state_generation=selected_generation;
+   if(setup.execution_state==EXEC_SUBMITTING) {
+      setup.execution_state=EXEC_UNCERTAIN;
+      setup.next_attempt_time=TimeCurrent()+InpRetryIntervalSeconds;
+      if(!SaveSetupState()) return false;
+      Print("PA-Sweep: restored an in-flight request as uncertain; history reconciliation is required before retry.");
+   } else Print("PA-Sweep: restored state snapshot generation ",state_generation,"; last processed M15=",TimeToString(last_processed_m15),", pending signal=",(setup.mss_confirmed?TimeToString(setup.signal_time):"none"));
+   return true;
+}
+
+int H1Bias() {
+   double h1,h2,l1,l2;
+   if(GetPivots(PERIOD_H1,true,h1,h2)<2 || GetPivots(PERIOD_H1,false,l1,l2)<2) return 0;
+   if(h1>h2 && l1>l2) return 1;
+   if(h1<h2 && l1<l2) return -1;
+   return 0;
+}
+
+int H1BiasAt(datetime asof_time,bool &history_ok) {
+   history_ok=false;
+   int start_shift=iBarShift(_Symbol,PERIOD_H1,asof_time,false);
+   if(start_shift<0) return 0;
+   double h1,h2,l1,l2;
+   int nh=GetPivots(PERIOD_H1,true,h1,h2,1,start_shift);
+   int nl=GetPivots(PERIOD_H1,false,l1,l2,1,start_shift);
+   if(nh<2 || nl<2) return 0;
+   history_ok=true;
+   if(h1>h2 && l1>l2) return 1;
+   if(h1<h2 && l1<l2) return -1;
+   return 0;
+}
+
+bool HasPosition() {
+   for(int i=PositionsTotal()-1;i>=0;i--) {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket<=0 || PositionGetString(POSITION_SYMBOL)!=_Symbol) continue;
+      long magic=PositionGetInteger(POSITION_MAGIC);
+      if(magic==InpMagic || InpBlockForeignPositions) return true;
+   }
+   for(int i=OrdersTotal()-1;i>=0;i--) {
+      ulong ticket=OrderGetTicket(i);
+      if(ticket<=0 || OrderGetString(ORDER_SYMBOL)!=_Symbol) continue;
+      long magic=OrderGetInteger(ORDER_MAGIC);
+      if(magic==InpMagic || InpBlockForeignPositions) return true;
+   }
+   return false;
+}
+
+int ServerDateKey() {
+   datetime now=TimeTradeServer(); if(now<=0) now=TimeCurrent();
+   if(now<=0) return 0;
+   MqlDateTime d; TimeToStruct(now,d);
+   return d.year*10000+d.mon*100+d.day;
+}
+
+bool IsValidServerDateKey(double value) {
+   if(!MathIsValidNumber(value) || value<20000101 || value>99991231 || value!=MathFloor(value)) return false;
+   int key=(int)value, year=key/10000, month=(key/100)%100, day=key%100;
+   if(month<1 || month>12 || day<1 || day>31) return false;
+   MqlDateTime date_parts; date_parts.year=year; date_parts.mon=month; date_parts.day=day; date_parts.hour=0; date_parts.min=0; date_parts.sec=0;
+   datetime normalized=StructToTime(date_parts); MqlDateTime check; TimeToStruct(normalized,check);
+   return check.year==year && check.mon==month && check.day==day;
+}
+
+bool SetDailyRecoveryLock(int today,string reason) {
+   daily_first_run_allowed=false;
+   bool lock_saved=(today<=0 || WriteGV(daily_recovery_lock_key,(double)today));
+   GlobalVariablesFlush();
+   Print("PA-Sweep: daily baseline failure: ",reason,"; blocking new entries until a later server date.");
+   if(!lock_saved) Print("PA-Sweep: recovery lock could not be persisted; this session remains fail-closed.");
+   return false;
+}
+
+bool EnsureDailyBaseline(double &baseline) {
+   int today=ServerDateKey();
+   if(today<20000101) return SetDailyRecoveryLock(today,"broker server time is unavailable");
+   double lock_date=0;
+   bool safe_rollover=false;
+   if(GlobalVariableCheck(daily_recovery_lock_key)) {
+      if(!ReadGV(daily_recovery_lock_key,lock_date)) return SetDailyRecoveryLock(today,"recovery lock is corrupt");
+      if(lock_date<0 || (lock_date>0 && !IsValidServerDateKey(lock_date))) return SetDailyRecoveryLock(today,"recovery lock date is out of range");
+      if(lock_date>0) {
+         if(lock_date>=(double)today) return SetDailyRecoveryLock(today,"recovery lock is active");
+         if(!WriteGV(daily_recovery_lock_key,0.0)) return SetDailyRecoveryLock(today,"could not clear recovery lock at server-day rollover");
+         safe_rollover=true;
+      }
+   }
+   if(safe_rollover) {
+      double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+      if(!MathIsValidNumber(equity) || equity<=0) return SetDailyRecoveryLock(today,"equity unavailable after safe server-day rollover");
+      if(!WriteGV(daily_marker_key,0.0) || !WriteGV(daily_base_key,equity) || !WriteGV(daily_date_key,(double)today) || !WriteGV(daily_marker_key,1.0)) return SetDailyRecoveryLock(today,"could not recover daily baseline after server-day rollover");
+      GlobalVariablesFlush(); baseline=equity; daily_first_run_allowed=false;
+      Print("PA-Sweep: daily baseline recovered after server-day rollover; reference equity=",DoubleToString(baseline,2)); return true;
+   }
+   bool has_date=GlobalVariableCheck(daily_date_key), has_base=GlobalVariableCheck(daily_base_key), has_marker=GlobalVariableCheck(daily_marker_key);
+   double saved_date=0,saved_base=0,saved_marker=0;
+   bool base_valid=has_base && ReadGV(daily_base_key,saved_base) && saved_base>0;
+   if(has_marker && !ReadGV(daily_marker_key,saved_marker)) return SetDailyRecoveryLock(today,"initialization marker is corrupt");
+   if(has_date && !ReadGV(daily_date_key,saved_date)) return SetDailyRecoveryLock(today,"saved server date is corrupt");
+   if(has_date && !IsValidServerDateKey(saved_date)) return SetDailyRecoveryLock(today,"saved server date is invalid");
+
+   bool initialize=false;
+   if(has_marker && saved_marker==0.0) {
+      if(!has_date) { Print("PA-Sweep: daily baseline initialization is in progress; entries blocked until its next check."); return false; }
+      if(saved_date<(double)today) initialize=true;
+      else if(saved_date==(double)today && base_valid) {
+         if(!WriteGV(daily_marker_key,1.0)) return SetDailyRecoveryLock(today,"could not commit completed baseline initialization");
+         GlobalVariablesFlush(); baseline=saved_base; daily_first_run_allowed=false; return true;
+      } else if(saved_date==(double)today) {
+         Print("PA-Sweep: daily baseline initialization is incomplete; entries blocked until its next check."); return false;
+      } else return SetDailyRecoveryLock(today,"baseline initialization marker has a future date");
+   } else if(has_marker && saved_marker==1.0) {
+      if(!has_date || saved_date<20000101 || saved_date>99991231) return SetDailyRecoveryLock(today,"initialized baseline is missing its valid date");
+      if(saved_date<(double)today) initialize=true;
+      else if(saved_date==(double)today && base_valid) { baseline=saved_base; return true; }
+      else return SetDailyRecoveryLock(today,"same-day baseline is missing, invalid, or dated in the future");
+   } else if(!has_marker && has_date && has_base && saved_date==(double)today && base_valid) {
+      // Migrate the prior version's account/server-scoped date+equity keys without resetting today's reference.
+      if(!WriteGV(daily_marker_key,1.0)) return SetDailyRecoveryLock(today,"could not migrate valid same-day baseline marker");
+      GlobalVariablesFlush(); baseline=saved_base; daily_first_run_allowed=false;
+      Print("PA-Sweep: preserved and marked the prior version's same-day equity baseline."); return true;
+   } else if(!has_marker && !has_date && !has_base && daily_first_run_allowed) {
+      initialize=true;
+   } else if(has_date && saved_date>=20000101 && saved_date<(double)today) {
+      initialize=true; // A verified earlier server date permits rollover recovery.
+   } else {
+      return SetDailyRecoveryLock(today,"persisted daily state is incomplete and cannot be identified as first use or a server-day rollover");
+   }
+   if(!initialize) return SetDailyRecoveryLock(today,"baseline initialization state is inconsistent");
+   double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   if(!MathIsValidNumber(equity) || equity<=0) return SetDailyRecoveryLock(today,"current equity is unavailable");
+   if(!WriteGV(daily_marker_key,0.0) || !WriteGV(daily_base_key,equity) || !WriteGV(daily_date_key,(double)today) || !WriteGV(daily_marker_key,1.0)) {
+      return SetDailyRecoveryLock(today,"could not atomically persist the new daily reference");
+   }
+   GlobalVariablesFlush(); baseline=equity; daily_first_run_allowed=false;
+   Print("PA-Sweep: daily reference equity initialized for server date ",today,": ",DoubleToString(baseline,2));
+   return true;
+}
+
+bool UpdatePeakEquity() {
+   double eq=AccountInfoDouble(ACCOUNT_EQUITY), stored=0;
+   if(!MathIsValidNumber(eq) || eq<=0 || !ReadGV(StateKey("H"),stored) || stored<=0) {
+      peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity state is missing or invalid; new entries blocked."); return false;
+   }
+   peak_equity=MathMax(stored,peak_equity);
+   if(eq>peak_equity) peak_equity=eq;
+   if(peak_equity!=stored) {
+      if(!WriteGV(StateKey("H"),peak_equity)) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: could not persist equity high-water mark; blocking new entries."); return false; }
+      GlobalVariablesFlush();
+   }
+   return true;
+}
+
+bool RiskAllowed() {
+   double eq=AccountInfoDouble(ACCOUNT_EQUITY);
+   if(!MathIsValidNumber(eq) || eq<=0 || !UpdatePeakEquity()) return false;
+   if(InpMaxDrawdownPercent>0 && eq<=peak_equity*(1.0-InpMaxDrawdownPercent/100.0)) return false;
+   if(InpMaxDailyLossPercent>0) {
+      double baseline=0;
+      if(!EnsureDailyBaseline(baseline)) return false;
+      // Account equity captures realized and floating P&L, commissions and swap.
+      if(eq<=baseline*(1.0-InpMaxDailyLossPercent/100.0)) {
+         Print("PA-Sweep: daily loss limit reached; new entries blocked. Existing positions remain open. Equity=",DoubleToString(eq,2),", reference=",DoubleToString(baseline,2));
+         return false;
+      }
+   }
+   return true;
+}
+
+bool TradingConditions(string &reason) {
+   reason="";
+   if(!InpEnableTrading) { reason="InpEnableTrading is false"; return false; }
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED)) { reason="terminal or EA trade permission is disabled"; return false; }
+   if(!RiskAllowed()) { reason="daily loss/drawdown protection or persisted risk state blocks entries"; return false; }
+   if(HasPosition()) { reason="a blocking position exists on this symbol"; return false; }
+   MqlTick tick; if(!SymbolInfoTick(_Symbol,tick)) { reason="current tick is unavailable"; return false; }
+   if((tick.ask-tick.bid)/_Point>EffectiveSpreadLimit()) { reason="spread exceeds configured maximum"; return false; }
+   if(InpUseTradingHours) {
+      MqlDateTime dt; TimeToStruct(TimeTradeServer()>0?TimeTradeServer():TimeCurrent(),dt);
+      if(InpStartHour<=InpEndHour) { if(dt.hour<InpStartHour || dt.hour>=InpEndHour) { reason="outside configured trading hours"; return false; } }
+      else if(dt.hour<InpStartHour && dt.hour>=InpEndHour) { reason="outside configured overnight trading hours"; return false; }
+   }
+   return true;
+}
+
+double NormalizeToTick(double price,bool round_up,double tick_size,int digits) {
+   if(tick_size<=0) return 0;
+   double units=price/tick_size;
+   double normalized=(round_up?MathCeil(units-1e-10):MathFloor(units+1e-10))*tick_size;
+   return NormalizeDouble(normalized,digits);
+}
+
+double NormalizeVolumeDown(double requested) {
+   double minv=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   double maxv=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX);
+   double step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP);
+   if(step<=0 || requested<minv) return 0;
+   double v=MathMin(requested,maxv);
+   v=MathFloor(v/step+1e-10)*step;
+   int digits=0; while(digits<8 && MathAbs(step-NormalizeDouble(step,digits))>1e-10) digits++;
+   v=NormalizeDouble(v,digits);
+   if(v<minv) return 0;
+   return v;
+}
+
+bool PrepareAndSendOrder(string &reason,uint &retcode,ulong &order_ticket) {
+   reason=""; retcode=0; order_ticket=0;
+   if(!setup.active || !setup.mss_confirmed) { reason="no confirmed pending signal"; return false; }
+   MqlTick tick; if(!SymbolInfoTick(_Symbol,tick)) { reason="tick unavailable"; return false; }
+   double atr[1]; if(CopyBuffer(atr_handle,0,1,1,atr)!=1 || atr[0]<=0) { reason="closed-bar ATR is unavailable"; return false; }
+   double point=SymbolInfoDouble(_Symbol,SYMBOL_POINT);
+   double tick_size=SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE);
+   int digits=(int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS);
+   if(point<=0 || tick_size<=0) { reason="invalid point/tick-size"; return false; }
+   double entry=(setup.direction==PA_BUY?NormalizeToTick(tick.ask,true,tick_size,digits):NormalizeToTick(tick.bid,false,tick_size,digits));
+   double buffer=EffectiveATRBuffer();
+   double sl=(setup.direction==PA_BUY?setup.sweep_extreme-buffer*atr[0]:setup.sweep_extreme+buffer*atr[0]);
+   sl=NormalizeToTick(sl,setup.direction==PA_SELL,tick_size,digits);
+   double risk_dist=MathAbs(entry-sl); if(risk_dist<=0) { reason="invalid stop distance"; return false; }
+   double tp=(setup.direction==PA_BUY?entry+InpRewardRisk*risk_dist:entry-InpRewardRisk*risk_dist);
+   tp=NormalizeToTick(tp,setup.direction==PA_BUY,tick_size,digits);
+   int stops=(int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_STOPS_LEVEL);
+   int freeze=(int)SymbolInfoInteger(_Symbol,SYMBOL_TRADE_FREEZE_LEVEL);
+   double min_distance=MathMax(stops,freeze)*point;
+   bool levels_ok;
+   if(setup.direction==PA_BUY)
+      levels_ok=(sl<tick.bid && tick.bid-sl+point*1e-8>=min_distance && tp>tick.bid && tp-tick.bid+point*1e-8>=min_distance);
+   else
+      levels_ok=(sl>tick.ask && sl-tick.ask+point*1e-8>=min_distance && tp<tick.ask && tick.ask-tp+point*1e-8>=min_distance);
+   if(!levels_ok) { reason="normalized SL/TP violates broker stop/freeze distance"; return false; }
+
+   ENUM_ORDER_TYPE order_type=(setup.direction==PA_BUY?ORDER_TYPE_BUY:ORDER_TYPE_SELL);
+   double one_lot_profit=0;
+   if(!OrderCalcProfit(order_type,_Symbol,1.0,entry,sl,one_lot_profit) || !MathIsValidNumber(one_lot_profit) || one_lot_profit>=0) {
+      reason="OrderCalcProfit could not estimate directional stop loss"; return false;
+   }
+   double loss_per_lot=MathAbs(one_lot_profit)+InpEstimatedCommissionPerLot;
+   double equity=AccountInfoDouble(ACCOUNT_EQUITY);
+   double risk_budget=equity*EffectiveRiskPercent()/100.0;
+   if(loss_per_lot<=0 || risk_budget<=0) { reason="invalid risk budget or per-lot cost"; return false; }
+   double raw_volume=risk_budget/loss_per_lot;
+   double min_volume=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN);
+   if(raw_volume<min_volume || loss_per_lot*min_volume>risk_budget+1e-8) {
+      reason="minimum volume risk exceeds budget (budget="+DoubleToString(risk_budget,2)+", minimum-risk="+DoubleToString(loss_per_lot*min_volume,2)+")"; return false;
+   }
+   double volume=NormalizeVolumeDown(raw_volume);
+   if(volume<=0) { reason="normalized volume is below broker minimum"; return false; }
+   double estimated_risk=loss_per_lot*volume;
+   double volume_step=SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP); int volume_digits=0;
+   while(volume_digits<8 && MathAbs(volume_step-NormalizeDouble(volume_step,volume_digits))>1e-10) volume_digits++;
+   Print("PA-Sweep: ",setup.direction==PA_BUY?"BUY":"SELL",", entry=",DoubleToString(entry,digits),", SL=",DoubleToString(sl,digits),", TP=",DoubleToString(tp,digits),", estimated risk=",DoubleToString(estimated_risk,2),", volume=",DoubleToString(volume,volume_digits));
+   setup.execution_state=EXEC_SUBMITTING;
+   setup.request_time=TimeTradeServer()>0?TimeTradeServer():TimeCurrent();
+   setup.next_attempt_time=setup.request_time+InpRetryIntervalSeconds;
+   setup.order_ticket=0;
+   if(!SaveSetupState()) { reason="could not persist in-flight state before send"; return false; }
+   trade.SetExpertMagicNumber(InpMagic); trade.SetDeviationInPoints(EffectiveDeviation());
+   trade.SetTypeFillingBySymbol(_Symbol);
+   string comment="PS"+IntegerToString((long)setup.signal_time);
+   bool sent=setup.direction==PA_BUY?trade.Buy(volume,_Symbol,0,sl,tp,comment):trade.Sell(volume,_Symbol,0,sl,tp,comment);
+   retcode=trade.ResultRetcode(); order_ticket=trade.ResultOrder(); setup.order_ticket=order_ticket;
+   Print("PA-Sweep: order response sent=",sent,", retcode=",retcode," ",trade.ResultRetcodeDescription(),", estimated risk=",DoubleToString(estimated_risk,2),", volume=",DoubleToString(volume,volume_digits),", signal comment=",comment);
+   return true;
+}
+
+datetime ServerNow() {
+   datetime now=TimeTradeServer(); if(now<=0) now=TimeCurrent(); return now;
+}
+
+void FinalizePendingSignal(string reason) {
+   Print("PA-Sweep: signal finalized/consumed, time=",TimeToString(setup.signal_time),", reason=",reason,"; no further order attempts will be made.");
+   if(setup.signal_time>last_consumed_signal) last_consumed_signal=setup.signal_time;
+   setup.active=false; setup.mss_confirmed=false; setup.execution_state=EXEC_NONE;
+   setup.signal_time=0; setup.attempt_count=0; setup.next_attempt_time=0; setup.execution_deadline=0; setup.request_time=0; setup.order_ticket=0;
+   if(!SaveSetupState()) persistence_ready=false;
+}
+
+enum ENUM_RECONCILE_RESULT { RECONCILE_ERROR=-1, RECONCILE_CLEAR=0, RECONCILE_ACTIVE=1, RECONCILE_EXECUTED=2 };
+
+ENUM_RECONCILE_RESULT ReconcilePendingOrder(string &detail) {
+   detail="";
+   string comment="PS"+IntegerToString((long)setup.signal_time);
+   for(int i=PositionsTotal()-1;i>=0;i--) {
+      ulong ticket=PositionGetTicket(i);
+      if(ticket>0 && PositionGetString(POSITION_SYMBOL)==_Symbol && PositionGetInteger(POSITION_MAGIC)==InpMagic) {
+         detail="matching EA position exists (ticket "+IntegerToString((long)ticket)+")"; return RECONCILE_EXECUTED;
+      }
+   }
+   for(int i=OrdersTotal()-1;i>=0;i--) {
+      ulong ticket=OrderGetTicket(i); if(ticket==0) continue;
+      if(OrderGetString(ORDER_SYMBOL)==_Symbol && OrderGetInteger(ORDER_MAGIC)==InpMagic) {
+         detail="EA order exists (ticket "+IntegerToString((long)ticket)+")"; return RECONCILE_ACTIVE;
+      }
+   }
+   datetime now=ServerNow(); datetime from=setup.request_time>0?setup.request_time-300:setup.signal_time-300;
+   if(now<=0 || from<=0 || !HistorySelect(from,now)) { detail="order/deal history is unavailable"; return RECONCILE_ERROR; }
+   bool rejected_order=false;
+   for(int i=0;i<HistoryDealsTotal();i++) {
+      ulong deal=HistoryDealGetTicket(i); if(deal==0) continue;
+      if(HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
+      string deal_comment=HistoryDealGetString(deal,DEAL_COMMENT);
+      ulong deal_order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+      long deal_time=HistoryDealGetInteger(deal,DEAL_TIME);
+      ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
+      if(deal_comment==comment || (setup.order_ticket>0 && deal_order==setup.order_ticket) || (deal_time>=setup.request_time && (entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT))) {
+         detail="matching deal exists (ticket "+IntegerToString((long)deal)+")"; return RECONCILE_EXECUTED;
+      }
+   }
+   for(int i=0;i<HistoryOrdersTotal();i++) {
+      ulong ticket=HistoryOrderGetTicket(i); if(ticket==0) continue;
+      if(HistoryOrderGetString(ticket,ORDER_SYMBOL)!=_Symbol || HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=InpMagic) continue;
+      string order_comment=HistoryOrderGetString(ticket,ORDER_COMMENT);
+      if(order_comment!=comment && !(setup.order_ticket>0 && ticket==setup.order_ticket)) continue;
+      ENUM_ORDER_STATE state=(ENUM_ORDER_STATE)HistoryOrderGetInteger(ticket,ORDER_STATE);
+      if(state==ORDER_STATE_FILLED) { detail="matching order is filled"; return RECONCILE_EXECUTED; }
+      if(state==ORDER_STATE_PLACED || state==ORDER_STATE_PARTIAL || state==ORDER_STATE_REQUEST_ADD || state==ORDER_STATE_REQUEST_MODIFY || state==ORDER_STATE_REQUEST_CANCEL) {
+         detail="matching order remains active/pending"; return RECONCILE_ACTIVE;
+      }
+      if(state==ORDER_STATE_REJECTED || state==ORDER_STATE_CANCELED || state==ORDER_STATE_EXPIRED) rejected_order=true;
+   }
+   detail=rejected_order?"history confirms a rejected/canceled order with no matching deal":"history query succeeded; no matching position, order, or deal found";
+   return RECONCILE_CLEAR;
+}
+
+void ManagePendingExecution() {
+   if(!persistence_ready || !setup.active || !setup.mss_confirmed) return;
+   datetime now=ServerNow(); if(now<=0) { Print("PA-Sweep: cannot read broker time; pending signal execution paused."); return; }
+   if(setup.execution_state==EXEC_SUBMITTING || setup.execution_state==EXEC_UNCERTAIN) {
+      string detail; ENUM_RECONCILE_RESULT result=ReconcilePendingOrder(detail);
+      if(result==RECONCILE_EXECUTED) { FinalizePendingSignal("reconciliation found execution: "+detail); return; }
+      if(result==RECONCILE_ACTIVE) {
+         if(now>=setup.execution_deadline) { FinalizePendingSignal("execution window expired while order/position status remained active: "+detail); return; }
+         if(now>=setup.next_attempt_time) { setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState(); Print("PA-Sweep: retry held; ",detail); }
+         return;
+      }
+      if(result==RECONCILE_ERROR) {
+         if(now>=setup.execution_deadline) FinalizePendingSignal("execution window expired while status remained uncertain; history unavailable, no retry performed");
+         else if(now>=setup.next_attempt_time) { setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState(); Print("PA-Sweep: retry blocked because execution status is uncertain: ",detail); }
+         return;
+      }
+      if(now>=setup.execution_deadline) { FinalizePendingSignal("execution window expired after successful history check with no matching order/deal"); return; }
+      if(now<setup.next_attempt_time) return;
+      Print("PA-Sweep: reconciliation before retry: ",detail);
+      setup.execution_state=EXEC_READY;
+   }
+   if(now>=setup.execution_deadline) { FinalizePendingSignal("bounded execution window expired"); return; }
+   if(setup.attempt_count>=InpMaxExecutionAttempts) { FinalizePendingSignal("maximum execution attempts reached"); return; }
+   if(now<setup.next_attempt_time) return;
+   setup.attempt_count++;
+   setup.execution_state=EXEC_READY;
+   setup.next_attempt_time=now+InpRetryIntervalSeconds;
+   if(!SaveSetupState()) { persistence_ready=false; return; }
+   Print("PA-Sweep: execution ",(setup.attempt_count==1?"attempt ":"retry "),setup.attempt_count,"/",InpMaxExecutionAttempts," for signal ",TimeToString(setup.signal_time));
+   string condition_reason;
+   if(!TradingConditions(condition_reason)) {
+      Print("PA-Sweep: execution attempt postponed: ",condition_reason);
+      if(setup.attempt_count>=InpMaxExecutionAttempts) FinalizePendingSignal("maximum attempts reached; last precondition failure: "+condition_reason);
+      return;
+   }
+   string send_reason; uint retcode=0; ulong order_ticket=0;
+   bool request_made=PrepareAndSendOrder(send_reason,retcode,order_ticket);
+   if(!request_made) {
+      Print("PA-Sweep: execution attempt rejected before request: ",send_reason);
+      if(!persistence_ready) return;
+      setup.execution_state=EXEC_READY; setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState();
+      if(setup.attempt_count>=InpMaxExecutionAttempts) FinalizePendingSignal("maximum attempts reached; last preparation failure: "+send_reason);
+      return;
+   }
+   setup.order_ticket=order_ticket;
+   if(retcode==TRADE_RETCODE_DONE || retcode==TRADE_RETCODE_DONE_PARTIAL || retcode==TRADE_RETCODE_PLACED) {
+      FinalizePendingSignal("broker accepted order, retcode="+IntegerToString((int)retcode)); return;
+   }
+   setup.execution_state=EXEC_UNCERTAIN; setup.next_attempt_time=now+InpRetryIntervalSeconds;
+   if(!SaveSetupState()) { persistence_ready=false; Print("PA-Sweep: order response was not accepted and uncertainty could not be persisted; no more requests this session."); return; }
+   Print("PA-Sweep: broker rejection/uncertain response retcode=",retcode,"; a retry requires position, active-order, and history reconciliation first.");
+   if(setup.attempt_count>=InpMaxExecutionAttempts) Print("PA-Sweep: final attempt returned an uncertain/rejected response; reconciliation continues, but no additional submission is allowed.");
+}
+
+bool ProcessClosedM15At(datetime candle_time,datetime forming_time) {
+   int m15_start=iBarShift(_Symbol,PERIOD_M15,forming_time,true);
+   if(m15_start<0) { Print("PA-Sweep: recovery history inconsistent: forming M15 candle not found at ",TimeToString(forming_time)); return false; }
+   MqlRates r[]; ArraySetAsSeries(r,true);
+   int n=CopyRates(_Symbol,PERIOD_M15,m15_start,300,r);
+   if(n<30 || r[0].time!=forming_time || r[1].time!=candle_time) { Print("PA-Sweep: recovery history inconsistent around candle ",TimeToString(candle_time),"; setup cannot be evaluated safely."); return false; }
+   bool h1_ok=false; int bias=H1BiasAt(forming_time,h1_ok);
+   if(!h1_ok) { Print("PA-Sweep: required confirmed H1 history unavailable at ",TimeToString(forming_time)); return false; }
+
+   bool expired_this_candle=false;
+   if(setup.active && !setup.mss_confirmed) {
+      setup.age++;
+      if(setup.age>InpSetupExpiryBars) {
+         Print("PA-Sweep: setup expired by candle count; sweep=",TimeToString(setup.sweep_time),", age=",setup.age);
+         setup.active=false; expired_this_candle=true;
+      } else {
+         bool after_sweep=(candle_time>setup.sweep_time && candle_time>setup.break_time);
+         bool buy_break=(setup.direction==PA_BUY && InpAllowBuy && bias==1 && after_sweep && r[2].close<=setup.break_level && r[1].close>setup.break_level && r[1].close>r[1].open);
+         bool sell_break=(setup.direction==PA_SELL && InpAllowSell && bias==-1 && after_sweep && r[2].close>=setup.break_level && r[1].close<setup.break_level && r[1].close<r[1].open);
+         if((buy_break || sell_break) && candle_time>last_consumed_signal) {
+            datetime now=forming_time;
+            setup.mss_confirmed=true; setup.signal_time=candle_time; setup.execution_state=EXEC_READY;
+            setup.attempt_count=0; setup.next_attempt_time=now; setup.execution_deadline=now+InpExecutionWindowMinutes*60;
+            setup.request_time=0; setup.order_ticket=0;
+            Print("PA-Sweep: MSS confirmed and queued, direction=",setup.direction==PA_BUY?"BUY":"SELL",", sweep=",TimeToString(setup.sweep_time),", signal=",TimeToString(setup.signal_time),", execution deadline=",TimeToString(setup.execution_deadline));
+         }
+      }
+   }
+   if(!setup.active && !expired_this_candle && bias!=0 && last_consumed_signal<candle_time) {
+      double swing=0,level=0; datetime swing_time=0,level_time=0;
+      if(bias==1 && InpAllowBuy && GetLatestPivot(PERIOD_M15,false,2,swing,swing_time,m15_start) && swing_time<candle_time && r[1].low<swing && r[1].close>swing) {
+         if(GetLatestPivot(PERIOD_M15,true,2,level,level_time,m15_start) && level_time<candle_time) {
+            setup.active=true; setup.direction=PA_BUY; setup.sweep_extreme=r[1].low; setup.break_level=level; setup.sweep_time=candle_time; setup.break_time=level_time; setup.age=0;
+            setup.mss_confirmed=false; setup.signal_time=0; setup.execution_state=EXEC_NONE; setup.attempt_count=0; setup.next_attempt_time=0; setup.execution_deadline=0; setup.request_time=0; setup.order_ticket=0;
+            Print("PA-Sweep: BUY sweep detected, candle=",TimeToString(setup.sweep_time),", low=",DoubleToString(setup.sweep_extreme,_Digits),", prior internal high=",DoubleToString(setup.break_level,_Digits),", level time=",TimeToString(setup.break_time));
+         }
+      } else if(bias==-1 && InpAllowSell && GetLatestPivot(PERIOD_M15,true,2,swing,swing_time,m15_start) && swing_time<candle_time && r[1].high>swing && r[1].close<swing) {
+         if(GetLatestPivot(PERIOD_M15,false,2,level,level_time,m15_start) && level_time<candle_time) {
+            setup.active=true; setup.direction=PA_SELL; setup.sweep_extreme=r[1].high; setup.break_level=level; setup.sweep_time=candle_time; setup.break_time=level_time; setup.age=0;
+            setup.mss_confirmed=false; setup.signal_time=0; setup.execution_state=EXEC_NONE; setup.attempt_count=0; setup.next_attempt_time=0; setup.execution_deadline=0; setup.request_time=0; setup.order_ticket=0;
+            Print("PA-Sweep: SELL sweep detected, candle=",TimeToString(setup.sweep_time),", high=",DoubleToString(setup.sweep_extreme,_Digits),", prior internal low=",DoubleToString(setup.break_level,_Digits),", level time=",TimeToString(setup.break_time));
+         }
+      }
+   }
+   last_processed_m15=candle_time;
+   return SaveSetupState();
+}
+
+void DiscardUnconfirmedSetup(string reason) {
+   if(setup.active && !setup.mss_confirmed) {
+      Print("PA-Sweep: pending setup discarded safely: ",reason);
+      setup.active=false; setup.age=0; setup.sweep_time=0; setup.break_time=0; setup.sweep_extreme=0; setup.break_level=0;
+   }
+}
+
+bool RecoverUnprocessedM15() {
+   if(!persistence_ready) return false;
+   int requested=InpMaxRecoveryBars+302;
+   MqlRates all[]; ArraySetAsSeries(all,true);
+   int n=CopyRates(_Symbol,PERIOD_M15,0,requested,all);
+   if(n<30) { Print("PA-Sweep: M15 recovery paused; insufficient closed-bar history."); return false; }
+   datetime latest_closed=all[1].time;
+   int cursor_shift=iBarShift(_Symbol,PERIOD_M15,last_processed_m15,true);
+   if(cursor_shift<0 || cursor_shift>=n) {
+      if(last_processed_m15>0) {
+         Print("PA-Sweep: last processed M15 candle is absent from available history; cursor reset to ",TimeToString(latest_closed));
+         DiscardUnconfirmedSetup("last processed candle missing from local M15 history");
+         last_processed_m15=latest_closed; SaveSetupState(); return persistence_ready;
+      }
+      last_processed_m15=latest_closed; SaveSetupState(); return persistence_ready;
+   }
+   if(cursor_shift<=1) return true;
+   int missed=cursor_shift-1;
+   if(missed>InpMaxRecoveryBars) {
+      Print("PA-Sweep: missed-bar recovery exceeds limit (",missed," > ",InpMaxRecoveryBars,"); no old entries will be replayed.");
+      DiscardUnconfirmedSetup("recovery window exceeded configured maximum");
+      last_processed_m15=latest_closed; SaveSetupState(); return persistence_ready;
+   }
+   if(missed>0) Print("PA-Sweep: recovering ",missed," unprocessed closed M15 candles chronologically from ",TimeToString(all[cursor_shift-1].time)," through ",TimeToString(latest_closed));
+   for(int i=cursor_shift-1;i>=1;i--) {
+      datetime candle_time=all[i].time, forming_time=all[i-1].time;
+      if(candle_time<=last_processed_m15) continue;
+      if(setup.mss_confirmed) {
+         last_processed_m15=candle_time;
+         if(!SaveSetupState()) return false;
+         continue;
+      }
+      if(setup.active && !setup.mss_confirmed) {
+         if(iBarShift(_Symbol,PERIOD_M15,setup.sweep_time,true)<0 || iBarShift(_Symbol,PERIOD_M15,setup.break_time,true)<0) {
+            DiscardUnconfirmedSetup("sweep or internal reference candle missing from history");
+         }
+      }
+      if(!ProcessClosedM15At(candle_time,forming_time)) {
+         DiscardUnconfirmedSetup("closed-candle processing lacked consistent M15/H1 history");
+         last_processed_m15=latest_closed; SaveSetupState(); return persistence_ready;
+      }
+   }
+   return true;
+}
+
+long HashString(string value) {
+   long hash=0;
+   for(int i=0;i<StringLen(value);i++) hash=(hash*31+(long)StringGetCharacter(value,i))%2147483647;
+   return hash;
+}
+
+int OnInit() {
+   if(InpSwingStrength<1 || InpSetupExpiryBars<1 || InpRiskPercent<=0 || InpXAU_RiskPercent<=0 || InpBTC_RiskPercent<=0 || InpRewardRisk<=0 || InpATRPeriod<1 || InpEstimatedCommissionPerLot<0 || InpMaxDailyLossPercent<0 || InpMaxDrawdownPercent<0 || InpMaxExecutionAttempts<1 || InpRetryIntervalSeconds<1 || InpExecutionWindowMinutes<1 || InpMaxRecoveryBars<1) return INIT_PARAMETERS_INCORRECT;
+   string server=AccountInfoString(ACCOUNT_SERVER);
+   long login=AccountInfoInteger(ACCOUNT_LOGIN), server_hash=HashString(server), symbol_hash=HashString(_Symbol);
+   identity_valid=(server!="" && login>0);
+   state_prefix="PS2."+IntegerToString(login)+"."+IntegerToString(server_hash)+"."+IntegerToString(symbol_hash)+"."+IntegerToString(InpMagic)+".";
+   if(StringLen(state_prefix)+2>63) { Print("PA-Sweep: state key exceeds the terminal Global Variable name limit."); return INIT_PARAMETERS_INCORRECT; }
+   string account_key=IntegerToString(login)+"."+IntegerToString(server_hash);
+   daily_base_key="PAS.D.E."+account_key; daily_date_key="PAS.D.D."+account_key;
+   daily_marker_key="PAS.D.M."+account_key; daily_recovery_lock_key="PAS.D.L."+account_key;
+   Print("PA-Sweep: persistence identity login=",login,", server=",server," (hash ",server_hash,"), symbol=",_Symbol," (hash ",symbol_hash,"), magic=",InpMagic);
+
+   string legacy_key="PS."+_Symbol+"."+IntegerToString(InpMagic)+".A";
+   bool had_state=GlobalVariableCheck(SlotKey(0,"V")) || GlobalVariableCheck(SlotKey(1,"V")) || GlobalVariableCheck(StateKey("H")) || GlobalVariableCheck(legacy_key);
+   bool had_daily=GlobalVariableCheck(daily_base_key) || GlobalVariableCheck(daily_date_key) || GlobalVariableCheck(daily_marker_key) || GlobalVariableCheck(daily_recovery_lock_key);
+   daily_first_run_allowed=(!had_state && !had_daily);
+   if(!identity_valid) { persistence_ready=false; daily_first_run_allowed=false; Print("PA-Sweep: account/server identity unavailable; new entries blocked."); }
+
+   if(InpMaxDailyLossPercent>0 && identity_valid) { double daily_reference=0; EnsureDailyBaseline(daily_reference); }
+   double current_equity=AccountInfoDouble(ACCOUNT_EQUITY), stored_peak=0;
+   if(GlobalVariableCheck(StateKey("H"))) {
+      if(!ReadGV(StateKey("H"),stored_peak) || stored_peak<=0) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity Global Variable is invalid; new entries blocked."); }
+      else peak_equity=MathMax(stored_peak,current_equity);
+   } else if(had_state) {
+      peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity value is missing while prior EA state exists; new entries blocked.");
+   } else peak_equity=current_equity;
+   if(peak_state_valid) {
+      if(current_equity>peak_equity) peak_equity=current_equity;
+      if(!WriteGV(StateKey("H"),peak_equity)) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: could not persist peak equity; new entries blocked."); }
+      GlobalVariablesFlush();
+   }
+
+   bool state_found=false; bool restored=LoadSetupState(state_found);
+   datetime closed[1]; datetime latest_closed=(CopyTime(_Symbol,PERIOD_M15,1,1,closed)==1?closed[0]:0);
+   if(!restored) {
+      if(state_found) Print("PA-Sweep: corrupt state snapshot reset; skipping to latest closed candle to prevent signal replay.");
+      if(legacy_key!="" && GlobalVariableCheck(legacy_key)) Print("PA-Sweep: legacy non-account-isolated setup state ignored; historical candles will not be replayed.");
+      ZeroMemory(setup); last_consumed_signal=0; active_state_slot=-1; state_generation=0; persistence_ready=(identity_valid && peak_state_valid);
+      last_processed_m15=latest_closed;
+      if(!SaveSetupState()) persistence_ready=false;
+   } else if(last_processed_m15<=0) {
+      Print("PA-Sweep: restored state has no valid M15 cursor; pending setup discarded and cursor reinitialized.");
+      ZeroMemory(setup); active_state_slot=-1; state_generation=0; last_processed_m15=latest_closed; persistence_ready=(identity_valid && peak_state_valid);
+      if(!SaveSetupState()) persistence_ready=false;
+   } else {
+      if(setup.active && !setup.mss_confirmed && (iBarShift(_Symbol,PERIOD_M15,setup.sweep_time,true)<0 || iBarShift(_Symbol,PERIOD_M15,setup.break_time,true)<0)) {
+         DiscardUnconfirmedSetup("required sweep/reference candle absent on restart"); SaveSetupState();
+      }
+      if(setup.mss_confirmed && setup.signal_time<=last_consumed_signal) {
+         FinalizePendingSignal("restored signal identity was already consumed");
+      }
+   }
+   datetime current_bar[1]; if(CopyTime(_Symbol,PERIOD_M15,0,1,current_bar)==1) last_m15_bar=current_bar[0];
+   recovery_pending=true;
+   atr_handle=iATR(_Symbol,PERIOD_M15,InpATRPeriod); if(atr_handle==INVALID_HANDLE) return INIT_FAILED;
+   trade.SetExpertMagicNumber(InpMagic); return INIT_SUCCEEDED;
+}
+void OnDeinit(const int reason) { if(atr_handle!=INVALID_HANDLE) IndicatorRelease(atr_handle); }
+void OnTick() {
+   bool new_bar=NewBar(PERIOD_M15,last_m15_bar);
+   if(recovery_pending || new_bar) {
+      if(InpMaxDailyLossPercent>0) { double daily_reference=0; EnsureDailyBaseline(daily_reference); }
+      if(identity_valid && peak_state_valid) UpdatePeakEquity();
+      recovery_pending=!RecoverUnprocessedM15();
+   }
+   ManagePendingExecution();
+}
