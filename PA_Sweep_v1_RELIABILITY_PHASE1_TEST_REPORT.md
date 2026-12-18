@@ -61,3 +61,79 @@ No interactive terminal/broker session was available in this environment. None o
 8. **Existing compile artifact is stale.** The repository `PA_Sweep_v1.ex5` was not rebuilt by this change. Rebuild in MetaEditor from the new `.mq5` before use.
 9. **Earlier audit items remain open** (not in Phase 1 scope): partial-fill verification, post-fill SL/TP/volume check, commission default 0.0, per-bar observation logs, peak sampling only on M15 bars / attempts, daily baseline set at first evaluation after day rollover, and recovery-skip logging.
 10. **No profitability or Strategy Tester claim.** Compilation does not test trading behavior.
+
+## 5. Repository integration and independent review (2026-12-18)
+
+- Committed source: `PA_Sweep_v1.mq5` on `main`, commit `ced080a58ec33ebfcfbb106d278a5fac63d0f2d0`.
+- GitHub blob SHA `514963c858672eac6f4a2876985c864cb55cc2ee` matches the local compiled file. SHA-256 `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232ab`.
+- Temporary transfer files removed in commit `8bad61bffbbbb2553c87e523415531d42276dd4d`.
+- MetaEditor compile of the committed source: **PASS**, `Result: 0 errors, 0 warnings, 2902 msec elapsed`.
+- No source code was changed during this review step.
+
+### Independent review findings
+
+| ID | Area | Finding | Severity |
+|---|---|---|---|
+| R1 | H1 | `HeartbeatInstanceLock()` only logs a warning when `WriteLockRecord()` fails. The lease can expire while the instance still trades. It should fail closed. | High |
+| R2 | H1 | `EventSetTimer()` return value is ignored. If the timer fails, heartbeat stops, the lease expires, and another instance can take over while this instance still trades. | High |
+| R3 | H3 | If both state slots are absent but `StateKey("H")` or other prior state evidence exists, `LoadSetupState()` returns `STATE_LOAD_NONE` and `OnInit()` creates a fresh snapshot. This can silently erase in-flight knowledge. | High |
+| R4 | H3 | Manual recovery resets `state_generation=0` and writes slot 0. If the other slot is still valid with a higher generation (for example, missing-cursor recovery), the next start selects the old slot and can loop back into recovery. | High |
+| R5 | H3 | `ReadStateSlot()` accepts boolean flags `a` and `m` with values such as 0.5. It does not require exactly 0 or 1. | Medium |
+| R6 | H3 | State, lock, and recovery keys include `InpMagic`. Changing `InpMagic` starts a new namespace and does not see the old pending/uncertain execution or recovery lock. | Medium |
+| R7 | H3 | Manual recovery overwrites corrupt state slots without archiving them first. Evidence is not preserved after recovery. | Medium |
+| R8 | H2 | `TRADE_RETCODE_DONE_PARTIAL` and `TRADE_RETCODE_PLACED` finalize the signal immediately. Filled volume, remaining order state, SL/TP, and position are not verified. | Medium |
+| R9 | H1 | Lease uses `TimeLocal()`. A system clock jump can make a live lock look stale or a stale lock look active. | Medium |
+| R10 | H2 | `PrepareAndSendOrder()` treats any `true` return as a broker request, including local `CTrade` failures. This is fail-closed but can require manual recovery for simple local rejections. | Low |
+| R11 | H3 | `ProcessClosedM15At()` returns `false` for both history failure and state-save failure. `RecoverUnprocessedM15()` then discards an unconfirmed setup and resets the cursor. | Low |
+
+### Updated test matrix
+
+| Check | Result |
+|---|---|
+| Source uploaded to GitHub and hash matches local compiled file | **PASS** |
+| Temporary files removed from repository | **PASS** |
+| MetaEditor compile of committed source | **PASS** (0 errors, 0 warnings) |
+| Strategy and risk inputs unchanged | **PASS** (no source edits in this step; prior diff) |
+| H1 lock ownership check on release/heartbeat | **PASS (static)** |
+| H1 heartbeat write failure fails closed | **FAIL** (R1) |
+| H1 timer failure handled | **FAIL** (R2) |
+| H1 simultaneous startup, stale lock, multi-terminal | **NOT TESTED** |
+| H2 no automatic retry after send | **PASS (static)** |
+| H2 strong identifier matching only | **PASS (static)** |
+| H2 state transitions persisted before send | **PASS (static)** |
+| H2 timeout, delayed response, disconnect, restart | **NOT TESTED** |
+| H2 partial fill and post-fill verification | **FAIL** (R8) |
+| H3 both slots corrupt -> recovery lock | **PASS (static)** |
+| H3 missing slots with prior state evidence | **FAIL** (R3) |
+| H3 manual recovery generation handling | **FAIL** (R4) |
+| H3 strict boolean validation | **FAIL** (R5) |
+| H3 input change safety for magic | **FAIL** (R6) |
+| H3 evidence preservation on manual recovery | **FAIL** (R7) |
+| H3 recovery lock persistence and manual authorization | **PASS (static)** |
+| Runtime scenario tests | **NOT TESTED** |
+| Duplicate-order proof | **NOT TESTED** |
+
+## 6. Phase 2 prioritized roadmap
+
+### P0 — fix before controlled demo testing
+
+1. **R3:** Treat missing state slots with existing state evidence (`H`, legacy, or partial slot fields) as corrupt. Set `CORRUPT_STATE` recovery lock and fail closed.
+2. **R4/R7:** On manual recovery, invalidate both slots and archive corrupt slot values before writing the clean snapshot. Set the new generation above any existing valid generation.
+3. **R1/R2:** Make heartbeat write failure fail closed. Check `EventSetTimer()` result and fail initialization if the timer cannot start. Verify lock ownership before trading or use a shorter lease with an ownership check.
+4. **R5:** Require `a` and `m` to be exactly 0 or 1 in `ReadStateSlot()`.
+5. **R6:** Detect existing state or recovery keys for the same account/server/symbol under another magic and block or warn. Document that changing magic starts a new namespace.
+6. **R8:** Verify partial fills and post-fill state: filled volume, remaining order, position, SL/TP, and magic. Do not finalize `DONE_PARTIAL`/`PLACED` without recording the fill state.
+
+### P1 — before any live use
+
+7. **R9:** Use a monotonic or server-based time source for the lease where possible, or document clock-jump risk.
+8. **R10/R11:** Separate history failure from persistence failure. Review local `CTrade` rejection handling.
+9. **Commission assumptions:** Keep `InpEstimatedCommissionPerLot=0.0` as a placeholder. Require broker cost configuration before testing.
+10. **Logging:** Add per-bar observation logs and execution transition logs with signal time, ticket, retcode, and state.
+11. **Recovery across restarts:** Add a documented recovery runbook and test corrupt slots, unresolved execution, and manual recovery on demo.
+12. **Cross-terminal duplicate risk:** Local file lock does not cover two PCs. Add operational control or server-side idempotency check before live use.
+
+### P2 — runtime proof on demo
+
+13. Run multi-instance, simultaneous start/stop, timeout, disconnect, delayed response, terminal restart, corrupt slots, manual recovery, and duplicate-order tests on a demo account. Do not start live trading.
+14. Do not start the Multi-Agent Trading System until Phase 1 fixes and demo tests are approved.
