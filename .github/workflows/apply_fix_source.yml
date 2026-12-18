@@ -15,7 +15,7 @@ jobs:
           fetch-depth: 0
       - name: Rebuild, verify, and commit
         run: |
-          cat .tmp/fixsrc_00 .tmp/fixsrc_01 .tmp/fixsrc_02 .tmp/fixsrc_03 .tmp/fixsrc_04 | gzip -dc > PA_Sweep_v1.mq5
+          cat .tmp/fixsrc_00 .tmp/fixsrc_01 .tmp/fixsrc_02 .tmp/fixsrc_03 .tmp/fixsrc_04a .tmp/fixsrc_04b | gzip -dc > PA_Sweep_v1.mq5
           echo "c231ac52f118196908ec4e65228b3dbe7a63285880857f0010113aa4259cdc30  PA_Sweep_v1.mq5" | sha256sum -c -
           test "$(wc -c < PA_Sweep_v1.mq5)" -eq 94789
           git rm -r .tmp
