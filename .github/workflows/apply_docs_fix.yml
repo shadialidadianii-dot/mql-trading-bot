@@ -1,0 +1,31 @@
+name: Apply correction docs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply_docs_fix.yml']
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Rebuild, verify, and commit
+        run: |
+          cat .tmp/cl_0 .tmp/cl_1 | gzip -dc > PA_Sweep_v1_CHANGELOG.md
+          cat .tmp/tr_0 .tmp/tr_1 | gzip -dc > PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md
+          cat .tmp/im_0 .tmp/im_1 | gzip -dc > PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md
+          cat .tmp/cr_0 .tmp/cr_1 | gzip -dc > PA_Sweep_v1_AUDIT_CORRECTIONS_REPORT.md
+          echo "65a417e7bfc60bd58f34303db8d609a44fc24ba2fed741d852dc40bce3fc74f4  PA_Sweep_v1_CHANGELOG.md" | sha256sum -c -
+          echo "04160ea53e81793350a2677d7b53841b27770381c1b9ed7494acb32598d6d0a0  PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md" | sha256sum -c -
+          echo "cff862e674b0bc7f4324677c780bb3f3a88611d180c02e9441147e894942e00d  PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md" | sha256sum -c -
+          echo "0961df8787b5037a899189bcb831a71c31681b03331c74ac1240ed2010e0ce6c  PA_Sweep_v1_AUDIT_CORRECTIONS_REPORT.md" | sha256sum -c -
+          git rm -r .tmp
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PA_Sweep_v1_CHANGELOG.md PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md PA_Sweep_v1_AUDIT_CORRECTIONS_REPORT.md
+          git commit -m "docs: record FIX-1 to FIX-6 audit corrections"
+          git push origin HEAD:main
