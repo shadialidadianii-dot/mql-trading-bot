@@ -31,6 +31,7 @@ input int    InpMaxRecoveryBars=1000;        // Maximum closed M15 candles repla
 input bool   InpUseTradingHours=false;
 input int    InpStartHour=0;
 input int    InpEndHour=24;
+input long   InpManualRecoveryId=0;        // Manual recovery: set to the recovery lock ID printed in the log, reload the EA, then reset to 0
 
 // Independent defaults; override only after checking the broker's symbol specs.
 input int    InpXAU_MaxSpreadPoints=80;
@@ -77,6 +78,23 @@ bool daily_first_run_allowed=false;
 bool recovery_pending=true;
 bool identity_valid=true;
 bool peak_state_valid=true;
+
+// Single-instance lock, manual recovery lock, and reconciliation guards.
+string instance_lock_path="";
+int    instance_lock_handle=INVALID_HANDLE;
+long   instance_lock_owner=0;
+datetime instance_lease_until=0;
+bool   instance_lock_held=false;
+long   lock_login=0, lock_server_hash=0, lock_symbol_hash=0, lock_magic=0, lock_terminal_hash=0;
+bool   recovery_locked=false;
+datetime last_reconcile_log_time=0;
+const int RECOVERY_REASON_CORRUPT_STATE=1;
+const int RECOVERY_REASON_UNRESOLVED_EXECUTION=2;
+const int INSTANCE_LEASE_SECONDS=15;
+const int INSTANCE_HEARTBEAT_SECONDS=5;
+const int STATE_MAX_AGE=1000000;
+const int STATE_MAX_ATTEMPTS=1000000;
+string recovery_id_key="", recovery_reason_key="", recovery_time_key="", recovery_signal_key="";
 
 double EffectiveRiskPercent() {
    if(StringFind(_Symbol,"XAU")>=0) return InpXAU_RiskPercent;
@@ -160,7 +178,9 @@ bool ReadStateSlot(int slot,long &generation) {
    if(g<1 || g>9007199254740991.0 || g!=MathFloor(g)) return false;
    generation=(long)g;
    if(!ReadGV(SlotKey(slot,"A"),a) || !ReadGV(SlotKey(slot,"D"),d) || !ReadGV(SlotKey(slot,"P"),p) || !ReadGV(SlotKey(slot,"L"),l) || !ReadGV(SlotKey(slot,"T"),t) || !ReadGV(SlotKey(slot,"B"),b) || !ReadGV(SlotKey(slot,"N"),n) || !ReadGV(SlotKey(slot,"M"),m) || !ReadGV(SlotKey(slot,"S"),s) || !ReadGV(SlotKey(slot,"E"),e) || !ReadGV(SlotKey(slot,"Q"),q) || !ReadGV(SlotKey(slot,"Y"),y) || !ReadGV(SlotKey(slot,"Z"),z) || !ReadGV(SlotKey(slot,"U"),u) || !ReadGV(SlotKey(slot,"O"),o) || !ReadGV(SlotKey(slot,"C"),c) || !ReadGV(SlotKey(slot,"R"),r)) return false;
-   if(generation<1 || g!=(double)generation || generation>9007199254740991 || a<0 || a>1 || (int)d<PA_BUY || (int)d>PA_SELL || d!=(double)(int)d || p<0 || l<0 || t<0 || t!=(double)(long)t || b<0 || b!=(double)(long)b || n<0 || n>InpSetupExpiryBars+1 || n!=(double)(int)n || m<0 || m>1 || s<0 || s!=(double)(long)s || e<EXEC_NONE || e>EXEC_UNCERTAIN || e!=(double)(int)e || q<0 || q>InpMaxExecutionAttempts || q!=(double)(int)q || y<0 || y!=(double)(long)y || z<0 || z!=(double)(long)z || u<0 || u!=(double)(long)u || o<0 || o>9007199254740991.0 || o!=(double)(ulong)o || c<0 || c!=(double)(long)c || r<0 || r!=(double)(long)r) return false;
+   // Bounds below are absolute sanity limits, not current input values. Changing EA inputs
+   // must not invalidate an existing snapshot or erase in-flight execution knowledge.
+   if(generation<1 || g!=(double)generation || generation>9007199254740991 || a<0 || a>1 || (int)d<PA_BUY || (int)d>PA_SELL || d!=(double)(int)d || p<0 || l<0 || t<0 || t!=(double)(long)t || b<0 || b!=(double)(long)b || n<0 || n>STATE_MAX_AGE || n!=(double)(int)n || m<0 || m>1 || s<0 || s!=(double)(long)s || e<EXEC_NONE || e>EXEC_UNCERTAIN || e!=(double)(int)e || q<0 || q>STATE_MAX_ATTEMPTS || q!=(double)(int)q || y<0 || y!=(double)(long)y || z<0 || z!=(double)(long)z || u<0 || u!=(double)(long)u || o<0 || o>9007199254740991.0 || o!=(double)(ulong)o || c<0 || c!=(double)(long)c || r<0 || r!=(double)(long)r) return false;
    if(a>0.5 && (p<=0 || l<=0 || t<=0 || b<=0 || b>=t)) return false;
    if(a>0.5 && (r<t || (m<0.5 && e!=EXEC_NONE))) return false;
    if(m>0.5 && (a<0.5 || s<=0 || e==EXEC_NONE || z<=0 || (e>=EXEC_SUBMITTING && u<=0))) return false;
@@ -205,24 +225,79 @@ bool SaveSetupState() {
    return true;
 }
 
-bool LoadSetupState(bool &state_found) {
-   long g0=0,g1=0; bool valid0=ReadStateSlot(0,g0), valid1=ReadStateSlot(1,g1);
-   state_found=GlobalVariableCheck(SlotKey(0,"V")) || GlobalVariableCheck(SlotKey(1,"V"));
+enum ENUM_STATE_LOAD_RESULT { STATE_LOAD_NONE=0, STATE_LOAD_OK=1, STATE_LOAD_CORRUPT=2 };
+
+ENUM_STATE_LOAD_RESULT LoadSetupState(string &detail) {
+   detail="";
+   long g0=0,g1=0;
+   bool slot0_present=GlobalVariableCheck(SlotKey(0,"V"));
+   bool slot1_present=GlobalVariableCheck(SlotKey(1,"V"));
+   bool valid0=ReadStateSlot(0,g0), valid1=ReadStateSlot(1,g1);
+   bool state_found=(slot0_present || slot1_present);
    if(!valid0 && !valid1) {
-      if(state_found) { persistence_ready=false; Print("PA-Sweep: no valid state snapshot; existing state is corrupt. New orders blocked pending safe reinitialization."); return false; }
-      return false;
+      if(state_found) { detail="both persisted state slots failed validation"; return STATE_LOAD_CORRUPT; }
+      detail="no persisted state";
+      return STATE_LOAD_NONE;
    }
    // ReadStateSlot loads into globals. Re-read the selected slot after selecting generation.
    int selected=(valid1 && (!valid0 || g1>g0)?1:0); long selected_generation=0;
-   if(!ReadStateSlot(selected,selected_generation)) { persistence_ready=false; Print("PA-Sweep: selected state snapshot failed validation; new orders blocked."); return false; }
+   if(!ReadStateSlot(selected,selected_generation)) { detail="selected state snapshot failed validation"; return STATE_LOAD_CORRUPT; }
    active_state_slot=selected; state_generation=selected_generation;
+   if(selected==0 && slot1_present) Print("PA-Sweep: note: state slot 1 is invalid or older; slot 0 generation ",state_generation," selected.");
+   if(selected==1 && slot0_present) Print("PA-Sweep: note: state slot 0 is invalid or older; slot 1 generation ",state_generation," selected.");
    if(setup.execution_state==EXEC_SUBMITTING) {
       setup.execution_state=EXEC_UNCERTAIN;
       setup.next_attempt_time=TimeCurrent()+InpRetryIntervalSeconds;
-      if(!SaveSetupState()) return false;
-      Print("PA-Sweep: restored an in-flight request as uncertain; history reconciliation is required before retry.");
+      if(!SaveSetupState()) { detail="restored in-flight request as uncertain but could not persist the transition"; return STATE_LOAD_OK; }
+      Print("PA-Sweep: restored an in-flight request as uncertain; reconciliation is required and no automatic retry will be sent.");
    } else Print("PA-Sweep: restored state snapshot generation ",state_generation,"; last processed M15=",TimeToString(last_processed_m15),", pending signal=",(setup.mss_confirmed?TimeToString(setup.signal_time):"none"));
+   return STATE_LOAD_OK;
+}
+
+// Recovery lock: 0 = no lock, 1 = valid active lock, 2 = present but corrupt.
+int ReadRecoveryLock(long &lock_id,int &reason,datetime &stamp,datetime &signal_time) {
+   lock_id=0; reason=0; stamp=0; signal_time=0;
+   bool has_id=GlobalVariableCheck(recovery_id_key);
+   bool has_other=GlobalVariableCheck(recovery_reason_key) || GlobalVariableCheck(recovery_time_key) || GlobalVariableCheck(recovery_signal_key);
+   if(!has_id && !has_other) return 0;
+   double idv=0,rv=0,tv=0,sv=0;
+   if(!has_id || !ReadGV(recovery_id_key,idv) || idv<1 || idv>9007199254740991.0 || idv!=MathFloor(idv)) return 2;
+   if(!ReadGV(recovery_reason_key,rv) || rv<RECOVERY_REASON_CORRUPT_STATE || rv>RECOVERY_REASON_UNRESOLVED_EXECUTION || rv!=MathFloor(rv)) return 2;
+   if(!ReadGV(recovery_time_key,tv) || tv<=0) return 2;
+   if(GlobalVariableCheck(recovery_signal_key)) { if(!ReadGV(recovery_signal_key,sv) || sv<0) return 2; }
+   lock_id=(long)idv; reason=(int)rv; stamp=(datetime)tv; signal_time=(datetime)sv;
+   return 1;
+}
+
+string RecoveryReasonName(int reason) {
+   if(reason==RECOVERY_REASON_CORRUPT_STATE) return "CORRUPT_STATE";
+   if(reason==RECOVERY_REASON_UNRESOLVED_EXECUTION) return "UNRESOLVED_EXECUTION";
+   return "UNKNOWN";
+}
+
+bool SetRecoveryLock(int reason,datetime signal_time) {
+   long id=((long)TimeLocal()*131 + (long)GetTickCount()*17 + (long)(MathRand()%1000003)) % 9007199254740991;
+   if(id<1) id=1;
+   double now=(double)(TimeLocal()>0?TimeLocal():TimeCurrent());
+   bool ok=WriteGV(recovery_id_key,(double)id);
+   ok=WriteGV(recovery_reason_key,(double)reason) && ok;
+   ok=WriteGV(recovery_time_key,now) && ok;
+   ok=WriteGV(recovery_signal_key,(double)signal_time) && ok;
+   GlobalVariablesFlush();
+   if(!ok) { recovery_locked=true; persistence_ready=false; Print("PA-Sweep: CRITICAL: recovery lock could not be persisted; trading and retries are disabled for this session."); return false; }
+   recovery_locked=true;
+   Print("PA-Sweep: RECOVERY LOCK SET. id=",id,", reason=",RecoveryReasonName(reason),", signal=",(signal_time>0?TimeToString(signal_time):"none"),". Trading and automatic retries are disabled. Manual recovery: set InpManualRecoveryId=",id," and reload the EA, then reset it to 0.");
    return true;
+}
+
+void ClearRecoveryLock() {
+   GlobalVariableDel(recovery_id_key);
+   GlobalVariableDel(recovery_reason_key);
+   GlobalVariableDel(recovery_time_key);
+   GlobalVariableDel(recovery_signal_key);
+   GlobalVariablesFlush();
+   recovery_locked=false;
+   Print("PA-Sweep: recovery lock cleared after explicit manual recovery.");
 }
 
 int H1Bias() {
@@ -386,6 +461,7 @@ bool RiskAllowed() {
 
 bool TradingConditions(string &reason) {
    reason="";
+   if(recovery_locked) { reason="recovery lock is active; manual recovery is required"; return false; }
    if(!InpEnableTrading) { reason="InpEnableTrading is false"; return false; }
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED)) { reason="terminal or EA trade permission is disabled"; return false; }
    if(!RiskAllowed()) { reason="daily loss/drawdown protection or persisted risk state blocks entries"; return false; }
@@ -492,75 +568,101 @@ void FinalizePendingSignal(string reason) {
    if(!SaveSetupState()) persistence_ready=false;
 }
 
-enum ENUM_RECONCILE_RESULT { RECONCILE_ERROR=-1, RECONCILE_CLEAR=0, RECONCILE_ACTIVE=1, RECONCILE_EXECUTED=2 };
+enum ENUM_RECONCILE_RESULT { RECONCILE_ERROR=-1, RECONCILE_NOT_FOUND=0, RECONCILE_PENDING=1, RECONCILE_CONFIRMED=2, RECONCILE_REJECTED=3 };
 
+// Matches only strong identifiers for THIS signal: the exact signal comment, or the saved
+// order ticket used as order/position/deal identity. Magic and symbol must always match.
+// Time is used only to select the history window, never as a trade identifier.
 ENUM_RECONCILE_RESULT ReconcilePendingOrder(string &detail) {
    detail="";
+   if(setup.signal_time<=0) { detail="signal identity is missing"; return RECONCILE_ERROR; }
    string comment="PS"+IntegerToString((long)setup.signal_time);
+   ulong saved_ticket=(ulong)setup.order_ticket;
    for(int i=PositionsTotal()-1;i>=0;i--) {
-      ulong ticket=PositionGetTicket(i);
-      if(ticket>0 && PositionGetString(POSITION_SYMBOL)==_Symbol && PositionGetInteger(POSITION_MAGIC)==InpMagic) {
-         detail="matching EA position exists (ticket "+IntegerToString((long)ticket)+")"; return RECONCILE_EXECUTED;
-      }
+      ulong ticket=PositionGetTicket(i); if(ticket==0) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol || PositionGetInteger(POSITION_MAGIC)!=InpMagic) continue;
+      string pcomment=PositionGetString(POSITION_COMMENT);
+      long pid=PositionGetInteger(POSITION_IDENTIFIER);
+      if(pcomment==comment) { detail="position ticket "+IntegerToString((long)ticket)+" matches the signal comment"; return RECONCILE_CONFIRMED; }
+      if(saved_ticket>0 && (ulong)pid==saved_ticket) { detail="position ticket "+IntegerToString((long)ticket)+" matches the saved order ticket"; return RECONCILE_CONFIRMED; }
    }
+   bool matching_active=false;
    for(int i=OrdersTotal()-1;i>=0;i--) {
       ulong ticket=OrderGetTicket(i); if(ticket==0) continue;
-      if(OrderGetString(ORDER_SYMBOL)==_Symbol && OrderGetInteger(ORDER_MAGIC)==InpMagic) {
-         detail="EA order exists (ticket "+IntegerToString((long)ticket)+")"; return RECONCILE_ACTIVE;
+      if(OrderGetString(ORDER_SYMBOL)!=_Symbol || OrderGetInteger(ORDER_MAGIC)!=InpMagic) continue;
+      string ocomment=OrderGetString(ORDER_COMMENT);
+      if(ocomment==comment || (saved_ticket>0 && ticket==saved_ticket)) {
+         detail="active order ticket "+IntegerToString((long)ticket)+" matches the signal identity";
+         matching_active=true;
       }
    }
-   datetime now=ServerNow(); datetime from=setup.request_time>0?setup.request_time-300:setup.signal_time-300;
-   if(now<=0 || from<=0 || !HistorySelect(from,now)) { detail="order/deal history is unavailable"; return RECONCILE_ERROR; }
-   bool rejected_order=false;
+   datetime now=ServerNow();
+   datetime base=(setup.request_time>0?setup.request_time:setup.signal_time);
+   datetime from=base-600;
+   if(now<=0 || from<=0 || !HistorySelect(from,now)) {
+      if(matching_active) { detail="matching active order exists; order history is unavailable"; return RECONCILE_PENDING; }
+      detail="order/deal history is unavailable"; return RECONCILE_ERROR;
+   }
    for(int i=0;i<HistoryDealsTotal();i++) {
       ulong deal=HistoryDealGetTicket(i); if(deal==0) continue;
       if(HistoryDealGetString(deal,DEAL_SYMBOL)!=_Symbol || HistoryDealGetInteger(deal,DEAL_MAGIC)!=InpMagic) continue;
-      string deal_comment=HistoryDealGetString(deal,DEAL_COMMENT);
-      ulong deal_order=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
-      long deal_time=HistoryDealGetInteger(deal,DEAL_TIME);
-      ENUM_DEAL_ENTRY entry=(ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal,DEAL_ENTRY);
-      if(deal_comment==comment || (setup.order_ticket>0 && deal_order==setup.order_ticket) || (deal_time>=setup.request_time && (entry==DEAL_ENTRY_IN || entry==DEAL_ENTRY_INOUT))) {
-         detail="matching deal exists (ticket "+IntegerToString((long)deal)+")"; return RECONCILE_EXECUTED;
-      }
+      string dcomment=HistoryDealGetString(deal,DEAL_COMMENT);
+      ulong dorder=(ulong)HistoryDealGetInteger(deal,DEAL_ORDER);
+      long dpos=HistoryDealGetInteger(deal,DEAL_POSITION_ID);
+      if(dcomment==comment) { detail="deal ticket "+IntegerToString((long)deal)+" matches the signal comment"; return RECONCILE_CONFIRMED; }
+      if(saved_ticket>0 && (dorder==saved_ticket || (ulong)dpos==saved_ticket)) { detail="deal ticket "+IntegerToString((long)deal)+" matches the saved order ticket"; return RECONCILE_CONFIRMED; }
    }
+   bool matching_history_order=false;
+   bool pending_order=false;
+   bool rejected_no_fill=false;
    for(int i=0;i<HistoryOrdersTotal();i++) {
       ulong ticket=HistoryOrderGetTicket(i); if(ticket==0) continue;
       if(HistoryOrderGetString(ticket,ORDER_SYMBOL)!=_Symbol || HistoryOrderGetInteger(ticket,ORDER_MAGIC)!=InpMagic) continue;
-      string order_comment=HistoryOrderGetString(ticket,ORDER_COMMENT);
-      if(order_comment!=comment && !(setup.order_ticket>0 && ticket==setup.order_ticket)) continue;
+      string ocomment=HistoryOrderGetString(ticket,ORDER_COMMENT);
+      if(ocomment!=comment && !(saved_ticket>0 && ticket==saved_ticket)) continue;
+      matching_history_order=true;
       ENUM_ORDER_STATE state=(ENUM_ORDER_STATE)HistoryOrderGetInteger(ticket,ORDER_STATE);
-      if(state==ORDER_STATE_FILLED) { detail="matching order is filled"; return RECONCILE_EXECUTED; }
-      if(state==ORDER_STATE_PLACED || state==ORDER_STATE_PARTIAL || state==ORDER_STATE_REQUEST_ADD || state==ORDER_STATE_REQUEST_MODIFY || state==ORDER_STATE_REQUEST_CANCEL) {
-         detail="matching order remains active/pending"; return RECONCILE_ACTIVE;
-      }
-      if(state==ORDER_STATE_REJECTED || state==ORDER_STATE_CANCELED || state==ORDER_STATE_EXPIRED) rejected_order=true;
+      if(state==ORDER_STATE_FILLED) { detail="history order ticket "+IntegerToString((long)ticket)+" is filled"; return RECONCILE_CONFIRMED; }
+      if(state==ORDER_STATE_PARTIAL) { detail="history order ticket "+IntegerToString((long)ticket)+" is partially filled"; return RECONCILE_CONFIRMED; }
+      if(state==ORDER_STATE_PLACED || state==ORDER_STATE_REQUEST_ADD || state==ORDER_STATE_REQUEST_MODIFY || state==ORDER_STATE_REQUEST_CANCEL) pending_order=true;
+      else if(state==ORDER_STATE_REJECTED || state==ORDER_STATE_CANCELED || state==ORDER_STATE_EXPIRED) rejected_no_fill=true;
+      else pending_order=true;
    }
-   detail=rejected_order?"history confirms a rejected/canceled order with no matching deal":"history query succeeded; no matching position, order, or deal found";
-   return RECONCILE_CLEAR;
+   if(matching_active || pending_order) { detail="a matching order is still active or in an unknown state"; return RECONCILE_PENDING; }
+   if(matching_history_order && rejected_no_fill) { detail="matching history order was rejected/canceled/expired and no matching deal exists"; return RECONCILE_REJECTED; }
+   detail="no matching order or deal for this signal identity was found; execution remains UNCERTAIN";
+   return RECONCILE_NOT_FOUND;
 }
 
 void ManagePendingExecution() {
+   if(recovery_locked) return;
    if(!persistence_ready || !setup.active || !setup.mss_confirmed) return;
    datetime now=ServerNow(); if(now<=0) { Print("PA-Sweep: cannot read broker time; pending signal execution paused."); return; }
    if(setup.execution_state==EXEC_SUBMITTING || setup.execution_state==EXEC_UNCERTAIN) {
+      if(setup.execution_state==EXEC_SUBMITTING) {
+         setup.execution_state=EXEC_UNCERTAIN;
+         if(!SaveSetupState()) { persistence_ready=false; Print("PA-Sweep: could not persist SUBMITTING->UNCERTAIN transition; execution paused."); return; }
+         Print("PA-Sweep: execution state changed to UNCERTAIN; no automatic retry will be sent.");
+      }
       string detail; ENUM_RECONCILE_RESULT result=ReconcilePendingOrder(detail);
-      if(result==RECONCILE_EXECUTED) { FinalizePendingSignal("reconciliation found execution: "+detail); return; }
-      if(result==RECONCILE_ACTIVE) {
-         if(now>=setup.execution_deadline) { FinalizePendingSignal("execution window expired while order/position status remained active: "+detail); return; }
-         if(now>=setup.next_attempt_time) { setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState(); Print("PA-Sweep: retry held; ",detail); }
+      if(result==RECONCILE_CONFIRMED) { FinalizePendingSignal("reconciliation confirmed execution: "+detail); return; }
+      if(result==RECONCILE_REJECTED) { FinalizePendingSignal("reconciliation confirmed a rejected/canceled order with no fill: "+detail); return; }
+      // Unresolved execution: never retry. Wait until the deadline, then require manual recovery.
+      if(now>=setup.execution_deadline) {
+         datetime sig=setup.signal_time;
+         Print("PA-Sweep: execution for signal ",TimeToString(sig)," is unresolved at the deadline: ",detail);
+         if(SetRecoveryLock(RECOVERY_REASON_UNRESOLVED_EXECUTION,sig)) {
+            FinalizePendingSignal("execution unresolved at deadline; no automatic retry was sent");
+         }
          return;
       }
-      if(result==RECONCILE_ERROR) {
-         if(now>=setup.execution_deadline) FinalizePendingSignal("execution window expired while status remained uncertain; history unavailable, no retry performed");
-         else if(now>=setup.next_attempt_time) { setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState(); Print("PA-Sweep: retry blocked because execution status is uncertain: ",detail); }
-         return;
+      if(TimeLocal()>=last_reconcile_log_time+InpRetryIntervalSeconds) {
+         last_reconcile_log_time=TimeLocal();
+         Print("PA-Sweep: execution remains UNCERTAIN; no automatic retry will be sent: ",detail);
       }
-      if(now>=setup.execution_deadline) { FinalizePendingSignal("execution window expired after successful history check with no matching order/deal"); return; }
-      if(now<setup.next_attempt_time) return;
-      Print("PA-Sweep: reconciliation before retry: ",detail);
-      setup.execution_state=EXEC_READY;
+      return;
    }
-   if(now>=setup.execution_deadline) { FinalizePendingSignal("bounded execution window expired"); return; }
+   if(now>=setup.execution_deadline) { FinalizePendingSignal("bounded execution window expired before send"); return; }
    if(setup.attempt_count>=InpMaxExecutionAttempts) { FinalizePendingSignal("maximum execution attempts reached"); return; }
    if(now<setup.next_attempt_time) return;
    setup.attempt_count++;
@@ -574,23 +676,24 @@ void ManagePendingExecution() {
       if(setup.attempt_count>=InpMaxExecutionAttempts) FinalizePendingSignal("maximum attempts reached; last precondition failure: "+condition_reason);
       return;
    }
+   // PrepareAndSendOrder persists EXEC_SUBMITTING before calling the trade function.
    string send_reason; uint retcode=0; ulong order_ticket=0;
    bool request_made=PrepareAndSendOrder(send_reason,retcode,order_ticket);
    if(!request_made) {
-      Print("PA-Sweep: execution attempt rejected before request: ",send_reason);
+      Print("PA-Sweep: execution attempt rejected before any broker request: ",send_reason);
       if(!persistence_ready) return;
-      setup.execution_state=EXEC_READY; setup.next_attempt_time=now+InpRetryIntervalSeconds; SaveSetupState();
+      setup.execution_state=EXEC_READY; setup.next_attempt_time=now+InpRetryIntervalSeconds;
+      if(!SaveSetupState()) { persistence_ready=false; return; }
       if(setup.attempt_count>=InpMaxExecutionAttempts) FinalizePendingSignal("maximum attempts reached; last preparation failure: "+send_reason);
       return;
    }
    setup.order_ticket=order_ticket;
    if(retcode==TRADE_RETCODE_DONE || retcode==TRADE_RETCODE_DONE_PARTIAL || retcode==TRADE_RETCODE_PLACED) {
-      FinalizePendingSignal("broker accepted order, retcode="+IntegerToString((int)retcode)); return;
+      FinalizePendingSignal("broker accepted order, retcode="+IntegerToString((int)retcode)+", ticket="+IntegerToString((long)order_ticket)); return;
    }
    setup.execution_state=EXEC_UNCERTAIN; setup.next_attempt_time=now+InpRetryIntervalSeconds;
-   if(!SaveSetupState()) { persistence_ready=false; Print("PA-Sweep: order response was not accepted and uncertainty could not be persisted; no more requests this session."); return; }
-   Print("PA-Sweep: broker rejection/uncertain response retcode=",retcode,"; a retry requires position, active-order, and history reconciliation first.");
-   if(setup.attempt_count>=InpMaxExecutionAttempts) Print("PA-Sweep: final attempt returned an uncertain/rejected response; reconciliation continues, but no additional submission is allowed.");
+   if(!SaveSetupState()) { persistence_ready=false; Print("PA-Sweep: unconfirmed order response and uncertainty could not be persisted; trading paused for this session."); return; }
+   Print("PA-Sweep: unconfirmed broker response retcode=",retcode,". Order is UNCERTAIN. No automatic retry will be sent; reconciliation continues and manual recovery is required if it stays unresolved.");
 }
 
 bool ProcessClosedM15At(datetime candle_time,datetime forming_time) {
@@ -699,17 +802,147 @@ long HashString(string value) {
    return hash;
 }
 
+// ---- Single-instance lock (H1) -------------------------------------------------
+// A lock file is held open without sharing flags in the terminal common folder (live)
+// or the local tester folder (Strategy Tester). A lease timestamp is also stored so a
+// live holder is rejected even if the platform allowed a shared open. The handle is
+// released by the OS on crash; the lease makes stale records detectable.
+
+string BuildLockRecord(long owner,datetime lease,int status) {
+   string st=(status==1?"ACTIVE":"RELEASED");
+   string rec="PAS2LOCK|1|"+IntegerToString(owner)+"|"+IntegerToString((long)lease)+"|"+IntegerToString(lock_login)+"|"+IntegerToString(lock_server_hash)+"|"+IntegerToString(lock_symbol_hash)+"|"+IntegerToString(lock_magic)+"|"+IntegerToString(lock_terminal_hash)+"|"+st;
+   while(StringLen(rec)<159) rec+=" ";
+   return rec+"\n";
+}
+
+bool ParseLockRecord(string rec,long &owner,datetime &lease,bool &active) {
+   int nl=StringFind(rec,"\n");
+   if(nl>=0) rec=StringSubstr(rec,0,nl);
+   StringTrimRight(rec);
+   StringTrimLeft(rec);
+   string p[]; int n=StringSplit(rec,'|',p);
+   if(n<10 || p[0]!="PAS2LOCK" || p[1]!="1") return false;
+   owner=(long)StringToInteger(p[2]);
+   lease=(datetime)StringToInteger(p[3]);
+   StringTrimRight(p[9]);
+   StringTrimLeft(p[9]);
+   active=(p[9]=="ACTIVE");
+   return true;
+}
+
+bool WriteLockRecord(int handle,int status) {
+   string rec=BuildLockRecord(instance_lock_owner,instance_lease_until,status);
+   FileSeek(handle,0,SEEK_SET);
+   uint written=FileWriteString(handle,rec,StringLen(rec));
+   FileFlush(handle);
+   return written>0;
+}
+
+string ReadLockRecordFromHandle(int handle) {
+   if(handle==INVALID_HANDLE) return "";
+   FileSeek(handle,0,SEEK_SET);
+   int size=(int)FileSize(handle);
+   if(size<=0) return "";
+   return FileReadString(handle,MathMin(size,400));
+}
+
+bool AcquireInstanceLock() {
+   if(MQLInfoInteger(MQL_TESTER) || MQLInfoInteger(MQL_OPTIMIZATION)) {
+      Print("PA-Sweep: single-instance file lock skipped in Strategy Tester/optimization (isolated test environment).");
+      instance_lock_held=true;
+      instance_lock_handle=INVALID_HANDLE;
+      return true;
+   }
+   instance_lock_owner=HashString(TerminalInfoString(TERMINAL_DATA_PATH)+"|"+IntegerToString(ChartID())+"|"+TimeToString(TimeLocal(),TIME_DATE|TIME_SECONDS)+"|"+IntegerToString((long)GetTickCount()));
+   if(instance_lock_owner<1) instance_lock_owner=1;
+   lock_terminal_hash=HashString(TerminalInfoString(TERMINAL_DATA_PATH));
+   string fname="PAS2_"+IntegerToString(lock_login)+"_"+IntegerToString(lock_server_hash)+"_"+IntegerToString(lock_symbol_hash)+"_"+IntegerToString(lock_magic)+".lock";
+   int flags=FILE_READ|FILE_WRITE|FILE_BIN|FILE_COMMON;
+   int h=FileOpen(fname,flags);
+   if(h==INVALID_HANDLE) {
+      string holder="unknown (lock record could not be read)";
+      int rh=FileOpen(fname,FILE_READ|FILE_BIN|FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_COMMON);
+      if(rh!=INVALID_HANDLE) {
+         string rec=ReadLockRecordFromHandle(rh);
+         FileClose(rh);
+         long owner=0; datetime lease=0; bool active=false;
+         if(ParseLockRecord(rec,owner,lease,active)) holder="owner="+IntegerToString(owner)+", lease until="+TimeToString(lease)+", active="+(active?"yes":"no");
+      }
+      Print("PA-Sweep: single-instance lock REJECTED. Another instance holds the lock for this account/server/symbol/magic (file=",fname,", ",holder,"). This instance will not start.");
+      return false;
+   }
+   string existing=ReadLockRecordFromHandle(h);
+   long prev_owner=0; datetime prev_lease=0; bool prev_active=false;
+   bool had_record=ParseLockRecord(existing,prev_owner,prev_lease,prev_active);
+   datetime now=TimeLocal();
+   if(had_record && prev_active && prev_owner>0 && prev_owner!=instance_lock_owner && prev_lease>=now) {
+      FileClose(h);
+      Print("PA-Sweep: single-instance lock REJECTED. Existing record is still within its lease: owner=",prev_owner,", lease until=",TimeToString(prev_lease),". No lock changes were made.");
+      return false;
+   }
+   if(had_record) Print("PA-Sweep: taking over stale/released single-instance lock record. previous owner=",prev_owner,", previous lease=",TimeToString(prev_lease),", previous active=",(prev_active?"yes":"no"));
+   instance_lock_handle=h;
+   instance_lock_held=true;
+   instance_lock_path=fname;
+   instance_lease_until=now+INSTANCE_LEASE_SECONDS;
+   if(!WriteLockRecord(h,1)) {
+      Print("PA-Sweep: single-instance lock could not be written; closing and aborting.");
+      FileClose(h); instance_lock_handle=INVALID_HANDLE; instance_lock_held=false;
+      return false;
+   }
+   Print("PA-Sweep: single-instance lock ACQUIRED. file=",fname,", owner=",instance_lock_owner,", lease until=",TimeToString(instance_lease_until));
+   return true;
+}
+
+void HeartbeatInstanceLock() {
+   if(!instance_lock_held || instance_lock_handle==INVALID_HANDLE) return;
+   instance_lease_until=TimeLocal()+INSTANCE_LEASE_SECONDS;
+   string rec=ReadLockRecordFromHandle(instance_lock_handle);
+   long owner=0; datetime lease=0; bool active=false;
+   if(ParseLockRecord(rec,owner,lease,active) && owner==instance_lock_owner) {
+      if(!WriteLockRecord(instance_lock_handle,1)) Print("PA-Sweep: WARNING: could not refresh single-instance lock lease.");
+   } else {
+      Print("PA-Sweep: WARNING: single-instance lock record owner mismatch during heartbeat; closing lock handle. Trading stays blocked.");
+      FileClose(instance_lock_handle);
+      instance_lock_handle=INVALID_HANDLE;
+      instance_lock_held=false;
+      persistence_ready=false;
+   }
+}
+
+void ReleaseInstanceLock() {
+   if(!instance_lock_held) return;
+   if(instance_lock_handle==INVALID_HANDLE) { instance_lock_held=false; return; }
+   string rec=ReadLockRecordFromHandle(instance_lock_handle);
+   long owner=0; datetime lease=0; bool active=false;
+   bool parsed=ParseLockRecord(rec,owner,lease,active);
+   if(parsed && owner==instance_lock_owner) {
+      WriteLockRecord(instance_lock_handle,0);
+      Print("PA-Sweep: single-instance lock RELEASED. file=",instance_lock_path,", owner=",instance_lock_owner);
+   } else {
+      Print("PA-Sweep: single-instance lock NOT released: record owner does not match this instance (record owner=",owner,", this=",instance_lock_owner,").");
+   }
+   FileClose(instance_lock_handle);
+   instance_lock_handle=INVALID_HANDLE;
+   instance_lock_held=false;
+}
+
 int OnInit() {
    if(InpSwingStrength<1 || InpSetupExpiryBars<1 || InpRiskPercent<=0 || InpXAU_RiskPercent<=0 || InpBTC_RiskPercent<=0 || InpRewardRisk<=0 || InpATRPeriod<1 || InpEstimatedCommissionPerLot<0 || InpMaxDailyLossPercent<0 || InpMaxDrawdownPercent<0 || InpMaxExecutionAttempts<1 || InpRetryIntervalSeconds<1 || InpExecutionWindowMinutes<1 || InpMaxRecoveryBars<1) return INIT_PARAMETERS_INCORRECT;
+   if(InpATRBuffer<0 || InpXAU_ATRBuffer<0 || InpBTC_ATRBuffer<0) return INIT_PARAMETERS_INCORRECT;
    string server=AccountInfoString(ACCOUNT_SERVER);
    long login=AccountInfoInteger(ACCOUNT_LOGIN), server_hash=HashString(server), symbol_hash=HashString(_Symbol);
    identity_valid=(server!="" && login>0);
    state_prefix="PS2."+IntegerToString(login)+"."+IntegerToString(server_hash)+"."+IntegerToString(symbol_hash)+"."+IntegerToString(InpMagic)+".";
-   if(StringLen(state_prefix)+2>63) { Print("PA-Sweep: state key exceeds the terminal Global Variable name limit."); return INIT_PARAMETERS_INCORRECT; }
+   if(StringLen(state_prefix)+4>63) { Print("PA-Sweep: state key exceeds the terminal Global Variable name limit."); return INIT_PARAMETERS_INCORRECT; }
    string account_key=IntegerToString(login)+"."+IntegerToString(server_hash);
    daily_base_key="PAS.D.E."+account_key; daily_date_key="PAS.D.D."+account_key;
    daily_marker_key="PAS.D.M."+account_key; daily_recovery_lock_key="PAS.D.L."+account_key;
+   recovery_id_key=StateKey("RID"); recovery_reason_key=StateKey("RRS"); recovery_time_key=StateKey("RTM"); recovery_signal_key=StateKey("RSG");
    Print("PA-Sweep: persistence identity login=",login,", server=",server," (hash ",server_hash,"), symbol=",_Symbol," (hash ",symbol_hash,"), magic=",InpMagic);
+
+   lock_login=login; lock_server_hash=server_hash; lock_symbol_hash=symbol_hash; lock_magic=InpMagic;
+   if(!AcquireInstanceLock()) return INIT_FAILED;
 
    string legacy_key="PS."+_Symbol+"."+IntegerToString(InpMagic)+".A";
    bool had_state=GlobalVariableCheck(SlotKey(0,"V")) || GlobalVariableCheck(SlotKey(1,"V")) || GlobalVariableCheck(StateKey("H")) || GlobalVariableCheck(legacy_key);
@@ -717,47 +950,140 @@ int OnInit() {
    daily_first_run_allowed=(!had_state && !had_daily);
    if(!identity_valid) { persistence_ready=false; daily_first_run_allowed=false; Print("PA-Sweep: account/server identity unavailable; new entries blocked."); }
 
-   if(InpMaxDailyLossPercent>0 && identity_valid) { double daily_reference=0; EnsureDailyBaseline(daily_reference); }
-   double current_equity=AccountInfoDouble(ACCOUNT_EQUITY), stored_peak=0;
-   if(GlobalVariableCheck(StateKey("H"))) {
-      if(!ReadGV(StateKey("H"),stored_peak) || stored_peak<=0) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity Global Variable is invalid; new entries blocked."); }
-      else peak_equity=MathMax(stored_peak,current_equity);
-   } else if(had_state) {
-      peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity value is missing while prior EA state exists; new entries blocked.");
-   } else peak_equity=current_equity;
-   if(peak_state_valid) {
-      if(current_equity>peak_equity) peak_equity=current_equity;
-      if(!WriteGV(StateKey("H"),peak_equity)) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: could not persist peak equity; new entries blocked."); }
-      GlobalVariablesFlush();
+   // ---- Recovery lock gate (H2 unresolved execution / H3 corrupt state)
+   recovery_locked=false;
+   long lock_id=0; int lock_reason=0; datetime lock_stamp=0, lock_signal=0;
+   int lock_status=ReadRecoveryLock(lock_id,lock_reason,lock_stamp,lock_signal);
+   bool manual_recovery=false;
+   if(lock_status!=0) {
+      if(lock_status==1 && InpManualRecoveryId>0 && InpManualRecoveryId==lock_id) {
+         manual_recovery=true;
+         Print("PA-Sweep: manual recovery id matches recovery lock id=",lock_id,", reason=",RecoveryReasonName(lock_reason),". Proceeding with manual recovery.");
+      } else {
+         if(lock_status==2) Print("PA-Sweep: ERROR: recovery lock exists but its record is corrupt. Trading is blocked; the lock cannot be cleared automatically. Inspect the recovery Global Variables manually.");
+         else if(InpManualRecoveryId>0) Print("PA-Sweep: ERROR: recovery lock is active (id=",lock_id,", reason=",RecoveryReasonName(lock_reason),"). InpManualRecoveryId=",InpManualRecoveryId," does not match. Trading stays blocked.");
+         else Print("PA-Sweep: ERROR: RECOVERY LOCK ACTIVE (id=",lock_id,", reason=",RecoveryReasonName(lock_reason),", set ",TimeToString(lock_stamp),"). Trading and automatic retries are blocked. Manual recovery: set InpManualRecoveryId=",(lock_status==1?IntegerToString(lock_id):"<unavailable>")," and reload the EA.");
+         Print("PA-Sweep: initialization aborted. Persisted state was not modified.");
+         ReleaseInstanceLock();
+         return INIT_FAILED;
+      }
    }
 
-   bool state_found=false; bool restored=LoadSetupState(state_found);
-   datetime closed[1]; datetime latest_closed=(CopyTime(_Symbol,PERIOD_M15,1,1,closed)==1?closed[0]:0);
-   if(!restored) {
-      if(state_found) Print("PA-Sweep: corrupt state snapshot reset; skipping to latest closed candle to prevent signal replay.");
-      if(legacy_key!="" && GlobalVariableCheck(legacy_key)) Print("PA-Sweep: legacy non-account-isolated setup state ignored; historical candles will not be replayed.");
-      ZeroMemory(setup); last_consumed_signal=0; active_state_slot=-1; state_generation=0; persistence_ready=(identity_valid && peak_state_valid);
-      last_processed_m15=latest_closed;
-      if(!SaveSetupState()) persistence_ready=false;
-   } else if(last_processed_m15<=0) {
-      Print("PA-Sweep: restored state has no valid M15 cursor; pending setup discarded and cursor reinitialized.");
-      ZeroMemory(setup); active_state_slot=-1; state_generation=0; last_processed_m15=latest_closed; persistence_ready=(identity_valid && peak_state_valid);
-      if(!SaveSetupState()) persistence_ready=false;
+   string load_detail="";
+   bool corrupt_to_reset=false;
+   ENUM_STATE_LOAD_RESULT load_result=STATE_LOAD_NONE;
+   if(manual_recovery && lock_reason==RECOVERY_REASON_CORRUPT_STATE) {
+      corrupt_to_reset=true;
+      Print("PA-Sweep: manual recovery confirmed for CORRUPT_STATE. Corrupt slots will be replaced by a clean snapshot; no old candle will be replayed.");
    } else {
+      load_result=LoadSetupState(load_detail);
+      if(load_result==STATE_LOAD_CORRUPT) {
+         if(manual_recovery) Print("PA-Sweep: manual recovery for UNRESOLVED_EXECUTION found corrupt state; a new CORRUPT_STATE recovery lock is required.");
+         SetRecoveryLock(RECOVERY_REASON_CORRUPT_STATE,0);
+         Print("PA-Sweep: ERROR: persisted setup state is corrupt (",load_detail,"). Trading and automatic retries are disabled. State slots were left untouched as evidence. Set InpManualRecoveryId to the lock id, then reload the EA.");
+         ReleaseInstanceLock();
+         return INIT_FAILED;
+      }
+   }
+
+   double current_equity=AccountInfoDouble(ACCOUNT_EQUITY), stored_peak=0;
+   if(corrupt_to_reset) {
+      peak_state_valid=true;
+      peak_equity=current_equity;
+      if(!MathIsValidNumber(peak_equity) || peak_equity<=0) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: cannot reset peak equity during manual recovery: equity unavailable."); ReleaseInstanceLock(); return INIT_FAILED; }
+      if(!WriteGV(StateKey("H"),peak_equity)) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: could not persist reset peak equity during manual recovery."); ReleaseInstanceLock(); return INIT_FAILED; }
+      GlobalVariablesFlush();
+      Print("PA-Sweep: manual recovery reset peak equity to current equity ",DoubleToString(peak_equity,2));
+   } else {
+      if(GlobalVariableCheck(StateKey("H"))) {
+         if(!ReadGV(StateKey("H"),stored_peak) || stored_peak<=0) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity Global Variable is invalid; new entries blocked."); }
+         else peak_equity=MathMax(stored_peak,current_equity);
+      } else if(had_state) {
+         peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: peak-equity value is missing while prior EA state exists; new entries blocked.");
+      } else peak_equity=current_equity;
+      if(peak_state_valid) {
+         if(current_equity>peak_equity) peak_equity=current_equity;
+         if(!WriteGV(StateKey("H"),peak_equity)) { peak_state_valid=false; persistence_ready=false; Print("PA-Sweep: could not persist peak equity; new entries blocked."); }
+         GlobalVariablesFlush();
+      }
+   }
+   if(InpMaxDailyLossPercent>0 && identity_valid) { double daily_reference=0; EnsureDailyBaseline(daily_reference); }
+
+   datetime closed[1]; datetime latest_closed=(CopyTime(_Symbol,PERIOD_M15,1,1,closed)==1?closed[0]:0);
+   bool state_ready=false;
+   if(corrupt_to_reset || load_result==STATE_LOAD_NONE) {
+      if(latest_closed<=0) {
+         Print("PA-Sweep: M15 history is unavailable at initialization; cannot initialize the state cursor safely.");
+         ReleaseInstanceLock();
+         return INIT_FAILED;
+      }
+      if(legacy_key!="" && GlobalVariableCheck(legacy_key)) Print("PA-Sweep: legacy non-account-isolated setup state ignored; historical candles will not be replayed.");
+      ZeroMemory(setup);
+      last_consumed_signal=latest_closed;
+      active_state_slot=-1;
+      state_generation=0;
+      persistence_ready=(identity_valid && peak_state_valid);
+      last_processed_m15=latest_closed;
+      if(!SaveSetupState()) {
+         persistence_ready=false;
+         Print("PA-Sweep: could not persist the initial state snapshot.");
+         if(manual_recovery) { ReleaseInstanceLock(); return INIT_FAILED; }
+      }
+      if(corrupt_to_reset) Print("PA-Sweep: manual recovery created a clean state snapshot. Cursor=",TimeToString(last_processed_m15),", consumed floor=",TimeToString(last_consumed_signal));
+      state_ready=persistence_ready;
+   } else {
+      if(last_processed_m15<=0) {
+         if(manual_recovery) Print("PA-Sweep: manual recovery found a restored snapshot without a valid M15 cursor; a new CORRUPT_STATE recovery lock is required.");
+         SetRecoveryLock(RECOVERY_REASON_CORRUPT_STATE,0);
+         Print("PA-Sweep: ERROR: restored state has no valid M15 cursor. Trading is blocked; persisted state was not modified. Set InpManualRecoveryId to the lock id and reload the EA.");
+         ReleaseInstanceLock();
+         return INIT_FAILED;
+      }
       if(setup.active && !setup.mss_confirmed && (iBarShift(_Symbol,PERIOD_M15,setup.sweep_time,true)<0 || iBarShift(_Symbol,PERIOD_M15,setup.break_time,true)<0)) {
          DiscardUnconfirmedSetup("required sweep/reference candle absent on restart"); SaveSetupState();
       }
       if(setup.mss_confirmed && setup.signal_time<=last_consumed_signal) {
          FinalizePendingSignal("restored signal identity was already consumed");
       }
+      if(manual_recovery && lock_reason==RECOVERY_REASON_UNRESOLVED_EXECUTION) {
+         if(setup.active || setup.mss_confirmed || setup.execution_state!=EXEC_NONE) FinalizePendingSignal("manual recovery of unresolved execution; no retry");
+         else Print("PA-Sweep: manual recovery confirmed for UNRESOLVED_EXECUTION; restored signal was already finalized.");
+      }
+      state_ready=persistence_ready;
    }
+
+   if(manual_recovery) {
+      if(state_ready) {
+         ClearRecoveryLock();
+         Print("PA-Sweep: manual recovery completed. Set InpManualRecoveryId back to 0 before the next EA start.");
+      } else {
+         Print("PA-Sweep: manual recovery could not complete because persistence is not ready; the recovery lock is kept. Check the log and retry.");
+         ReleaseInstanceLock();
+         return INIT_FAILED;
+      }
+   }
+
    datetime current_bar[1]; if(CopyTime(_Symbol,PERIOD_M15,0,1,current_bar)==1) last_m15_bar=current_bar[0];
    recovery_pending=true;
-   atr_handle=iATR(_Symbol,PERIOD_M15,InpATRPeriod); if(atr_handle==INVALID_HANDLE) return INIT_FAILED;
-   trade.SetExpertMagicNumber(InpMagic); return INIT_SUCCEEDED;
+   atr_handle=iATR(_Symbol,PERIOD_M15,InpATRPeriod); if(atr_handle==INVALID_HANDLE) { ReleaseInstanceLock(); return INIT_FAILED; }
+   trade.SetExpertMagicNumber(InpMagic);
+   EventSetTimer(INSTANCE_HEARTBEAT_SECONDS);
+   return INIT_SUCCEEDED;
 }
-void OnDeinit(const int reason) { if(atr_handle!=INVALID_HANDLE) IndicatorRelease(atr_handle); }
+
+void OnDeinit(const int reason) {
+   EventKillTimer();
+   ReleaseInstanceLock();
+   if(atr_handle!=INVALID_HANDLE) IndicatorRelease(atr_handle);
+}
+
+void OnTimer() {
+   if(instance_lock_held) HeartbeatInstanceLock();
+   if(instance_lock_held && !recovery_locked) ManagePendingExecution();
+}
+
 void OnTick() {
+   if(!instance_lock_held || recovery_locked) return;
    bool new_bar=NewBar(PERIOD_M15,last_m15_bar);
    if(recovery_pending || new_bar) {
       if(InpMaxDailyLossPercent>0) { double daily_reference=0; EnsureDailyBaseline(daily_reference); }
