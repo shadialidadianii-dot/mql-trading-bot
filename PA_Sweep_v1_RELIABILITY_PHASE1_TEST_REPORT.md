@@ -1,8 +1,9 @@
 # PA-Sweep v1 — Reliability Phase 1 Test Report
 
 Date: 2026-12-18
-Source reviewed: `PA_Sweep_v1.mq5` (1,094 lines, 65,267 bytes)
-Source SHA-256: `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232ab`
+Initial Phase 1 source reviewed: `PA_Sweep_v1.mq5` (1,094 lines, 65,267 bytes), SHA-256 `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232ab`.
+Latest correction source reviewed: `PA_Sweep_v1.mq5` (1,587 lines, 94,789 bytes), SHA-256 `c231ac52f118196908ec4e65228b3dbe7a63285880857f0010113aa4259cdc30`.
+Latest source commit: `fc1c0ee79af1c00d316211d5c3500519d1fdfcd3`.
 
 ## 1. Build result
 
@@ -15,7 +16,7 @@ Source SHA-256: `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232a
 
 | Check | Result | Detail |
 |---|---|---|
-| Strategy functions unchanged | **PASS** | `diff` of `ProcessClosedM15At()` and `PrepareAndSendOrder()` against the prior source showed no differences. `IsSwingHigh/Low`, `GetPivots`, `GetLatestPivot`, `H1Bias`, `H1BiasAt`, `NormalizeToTick`, `NormalizeVolumeDown` were not edited. |
+| Strategy functions unchanged | **PASS** | `ProcessClosedM15At()` strategy conditions are unchanged; only new expected-execution fields are reset on new/cleared setups. `PrepareAndSendOrder()` entry/SL/TP/ATR/risk/volume calculations are unchanged; the diff adds three expected-execution assignments before send (lines 595–597: `setup.expected_volume=volume; setup.expected_sl=sl; setup.expected_tp=tp;`). `IsSwingHigh/Low`, `GetPivots`, `GetLatestPivot`, `H1Bias`, `H1BiasAt`, `NormalizeToTick`, `NormalizeVolumeDown` were not edited. |
 | Risk inputs unchanged | **PASS** | `InpRiskPercent=0.25`, `InpXAU/BTC_RiskPercent=0.25`, `InpRewardRisk=1.5`, `InpMaxDailyLossPercent=1.0`, `InpMaxDrawdownPercent=10.0`, `InpSetupExpiryBars=12`, `InpSwingStrength=3`, ATR inputs, and `InpEnableTrading=false` are unchanged. Only `InpManualRecoveryId=0` was added. |
 | Snapshot format compatibility | **PASS** | Slot fields and names (`V,G,A..R`) and execution-state values 0–3 are unchanged. Validation now uses absolute bounds instead of current input values. |
 | H1 lock release ownership check | **PASS (static)** | `ReleaseInstanceLock()` and `HeartbeatInstanceLock()` compare stored owner token before writing. |
@@ -162,12 +163,12 @@ No interactive terminal, demo account, or broker session was available. All runt
 | Heartbeat write failure | **NOT TESTED** | R1 closes lock handle, sets `instance_lock_held=false` and `persistence_ready=false` on parse/ownership/write failure. |
 | Timer initialization failure | **NOT TESTED** | R2 checks `EventSetTimer()` and returns `INIT_FAILED` after releasing lock and ATR handle. |
 | Missing state slots with previous evidence | **NOT TESTED** | R3 returns `STATE_LOAD_CORRUPT` and sets `CORRUPT_STATE` lock when prior evidence exists. |
-| Manual recovery followed by terminal restart | **NOT TESTED** | R4 archives, invalidates slots, writes generation above max valid, verifies other slot lower. |
+| Manual recovery followed by terminal restart | **NOT TESTED** | R4/FIX-5 archives, captures both pre-recovery valid generations, invalidates slots, writes generation strictly above every valid pre-recovery generation, and verifies the restart selection rule selects the recovered slot. |
 | Invalid boolean values (0.5, 2) | **NOT TESTED** | R5 `ReadStateSlot()` requires exact `0.0` or `1.0` for `a` and `m`. |
-| Magic-number changes with existing state | **NOT TESTED** | R6 sets `MAGIC_NAMESPACE` lock and fails init when other-magic keys exist. |
-| Archive write failure | **NOT TESTED** | R7 stops recovery and keeps lock if archive open/write fails. |
-| Partial fills | **NOT TESTED** | R8 verifies filled volume, remaining order, position, symbol, magic, SL/TP; stays pending until verified. |
-| Placed orders | **NOT TESTED** | R8 verifies active order fields and stays pending while unfilled. |
+| Magic-number changes with existing state | **NOT TESTED** | R6 sets `MAGIC_NAMESPACE` lock and fails init when other-magic keys exist. FIX-1 allows authorized manual recovery to archive, verify, delete exact snapshot keys, and continue in one operation without weakening `H`/legacy/slot evidence checks. |
+| Archive write failure | **NOT TESTED** | FIX-2 checks byte count, calls `FileFlush()`, reopens, checks size and read-back content against snapshot, and deletes nothing on failure; archive filenames avoid same-second overwrite. |
+| Partial fills | **NOT TESTED** | R8/FIX-3 verifies filled volume, remaining order, position, symbol, magic, SL/TP; `ORDER_STATE_PARTIAL` or pending history keeps reconciliation pending even with old snapshots; remaining volume uses active or history source and is cross-checked when requested volume is known. |
+| Placed orders | **NOT TESTED** | R8/FIX-4 verifies active order fields and stays pending while unfilled; logs remaining volume from active order or history order with source label. |
 | Full fills | **NOT TESTED** | R8 verifies filled volume and position/order SL/TP before finalizing. |
 | Unresolved broker execution | **NOT TESTED** | No retry; deadline sets `UNRESOLVED_EXECUTION` lock. |
 | Restart during uncertain execution | **NOT TESTED** | Restores as `UNCERTAIN`; reconciliation continues without resend. |
@@ -189,3 +190,40 @@ No interactive terminal, demo account, or broker session was available. All runt
 | R11 history failure vs state-save failure | Open | Not in scope; remains open |
 
 See `PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md` for full fix details, diff summary, remaining risks, and the demo testing plan.
+
+## 8. Audit corrections FIX-1 to FIX-6 (2026-12-18)
+
+Source: `PA_Sweep_v1.mq5`, 94,789 bytes, 1,587 lines, SHA-256 `c231ac52f118196908ec4e65228b3dbe7a63285880857f0010113aa4259cdc30`, Git blob `33191c0f2ada8ea239f96f5292c4d626dd4823d1`. Source commit: `fc1c0ee79af1c00d316211d5c3500519d1fdfcd3`. Full details are in `PA_Sweep_v1_AUDIT_CORRECTIONS_REPORT.md`.
+
+### Static and build results
+
+| Check | Result | Detail |
+|---|---|---|
+| MetaEditor compile of correction source | **PASS** | `Result: 0 errors, 0 warnings, 6396 msec elapsed, cpu='X64 Regular'` |
+| Source diff limited to audited areas | **PASS (static)** | 9 hunks, +138/−72 lines against `41ef2a21e0937c574edda810d83d538200fd1d68`; only `HasPriorStateEvidence`, `LoadSetupState`, `ReconcilePendingOrder`, archive helpers, and `OnInit` recovery logic changed. |
+| Strategy and risk logic unchanged | **PASS (static)** | No changed lines in entry/exit, sweep, MSS, ATR, SL/TP, risk percentage, position sizing, or input definitions. `PrepareAndSendOrder()` only adds the three expected-execution assignments at lines 595–597. |
+| Committed source matches compiled source | **PASS** | Remote `main` source SHA-256 and Git blob match local compiled source (`c231ac52...`, blob `33191c0f...`, 94,789 bytes). |
+| FIX-1 one-pass authorized MAGIC_NAMESPACE recovery | **PASS (static)** | Recovery-lock evidence is ignored only for authorized manual `MAGIC_NAMESPACE`; `H`/legacy/slot evidence checks remain active. |
+| FIX-2 snapshot, verified archive, exact deletion | **PASS (static)** | Snapshot key names/values; full byte count, `FileFlush()` call, close/reopen, size and read-back compare; only exact snapshot keys deleted; fail closed; unique filenames. |
+| FIX-3 old snapshot with partial history | **PASS (static)** | `ORDER_STATE_PARTIAL` or pending history returns `RECONCILE_PENDING`; no confirm from position-only when history is unresolved; no resend. |
+| FIX-4 remaining-volume reporting | **PASS (static)** | Uses `active_remaining` when active order exists, else `hist_remaining` from history; logs source; cross-checks expected volume when known; no execution-state change solely for logging. |
+| FIX-5 pre-recovery generation verification | **PASS (static)** | Captures both slots before invalidation; requires strict greater than every valid pre-recovery generation; verifies recovered slot selection rule. |
+| FIX-6 documentation accuracy | **PASS** | Earlier `PrepareAndSendOrder()` claim corrected in this report; changelog and implementation report updated consistently. |
+| Temporary upload files removed | **PASS** | Temporary workflow removed in commit `ba6594276847b8c3e0711ac3a70c7583a2472dd2`; `.tmp` directory absent from `main`. |
+
+### Runtime scenarios (all **NOT TESTED**)
+
+No MetaTrader terminal, demo account, broker session, or runtime file-system test was available. Static review is not runtime proof.
+
+| Scenario | Result | Static evidence only |
+|---|---|---|
+| Authorized MAGIC_NAMESPACE recovery and restart | **NOT TESTED** | FIX-1 path ignores only recovery-lock keys during that recovery; new state saves and lock clears; next normal start sees no lock. |
+| MAGIC_NAMESPACE with concurrent new foreign key | **NOT TESTED** | FIX-2 deletes only snapshotted keys; post-delete check keeps lock if foreign evidence remains. |
+| Archive write/read-back failure | **NOT TESTED** | FIX-2 deletes nothing when open/write/size/read-back compare fails; lock kept. |
+| Same-second retry archive filenames | **NOT TESTED** | FIX-2 uses tick count plus `FileIsExist(...,FILE_COMMON)` suffix loop. |
+| Old snapshot + history `ORDER_STATE_PARTIAL` | **NOT TESTED** | FIX-3 keeps `RECONCILE_PENDING`; never confirms from position-only evidence. |
+| History-only pending remaining-volume log | **NOT TESTED** | FIX-4 logs `hist_remaining` with `history order` source and cross-checks expected volume when present. |
+| Manual CORRUPT_STATE recovery + restart selection | **NOT TESTED** | FIX-5 verifies strict generation increase and selection rule without reading invalidated other slot. |
+| Full compile/demo/broker regression | **NOT TESTED** | Build is static; runtime strategy and broker behavior were not exercised. |
+
+Remaining risks are listed in `PA_Sweep_v1_AUDIT_CORRECTIONS_REPORT.md`; all earlier runtime limitations still apply.
