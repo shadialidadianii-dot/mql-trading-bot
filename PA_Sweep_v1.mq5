@@ -259,23 +259,23 @@ bool HasAnyStateSlotField() {
    return false;
 }
 
-bool HasPriorStateEvidence() {
+bool HasPriorStateEvidence(bool ignore_recovery_lock=false) {
    if(GlobalVariableCheck(StateKey("H"))) return true;
    string legacy="PS."+_Symbol+"."+IntegerToString(InpMagic)+".A";
    if(GlobalVariableCheck(legacy)) return true;
-   if(GlobalVariableCheck(recovery_id_key) || GlobalVariableCheck(recovery_reason_key) || GlobalVariableCheck(recovery_time_key) || GlobalVariableCheck(recovery_signal_key)) return true;
+   if(!ignore_recovery_lock && (GlobalVariableCheck(recovery_id_key) || GlobalVariableCheck(recovery_reason_key) || GlobalVariableCheck(recovery_time_key) || GlobalVariableCheck(recovery_signal_key))) return true;
    return HasAnyStateSlotField();
 }
 
 enum ENUM_STATE_LOAD_RESULT { STATE_LOAD_NONE=0, STATE_LOAD_OK=1, STATE_LOAD_CORRUPT=2 };
 
-ENUM_STATE_LOAD_RESULT LoadSetupState(string &detail) {
+ENUM_STATE_LOAD_RESULT LoadSetupState(string &detail,bool ignore_recovery_lock_evidence=false) {
    detail="";
    long g0=0,g1=0;
    bool slot0_present=GlobalVariableCheck(SlotKey(0,"V"));
    bool slot1_present=GlobalVariableCheck(SlotKey(1,"V"));
    bool any_slot_field=HasAnyStateSlotField();
-   bool prior_evidence=HasPriorStateEvidence();
+   bool prior_evidence=HasPriorStateEvidence(ignore_recovery_lock_evidence);
    bool valid0=ReadStateSlot(0,g0), valid1=ReadStateSlot(1,g1);
    bool state_found=(slot0_present || slot1_present || any_slot_field);
    if(!valid0 && !valid1) {
@@ -798,11 +798,20 @@ ENUM_RECONCILE_RESULT ReconcilePendingOrder(string &detail) {
    }
    if(have_filled && expected_known && filled_volume>setup.expected_volume+vol_tol) { detail="filled volume exceeds the requested volume"; return RECONCILE_ERROR; }
    bool has_fill=(have_filled && filled_volume>1e-8);
-   double remaining_volume=(found_active_order?active_remaining:0.0);
-   bool unresolved_history_state=(hist_order_found && hist_pending_state && !found_active_order);
+   double remaining_volume=0.0;
+   string remaining_source="none";
+   if(found_active_order) { remaining_volume=active_remaining; remaining_source="active order"; }
+   else if(hist_order_found) { remaining_volume=hist_remaining; remaining_source="history order"; }
+   if(expected_known) {
+      if(found_active_order && !VolumeMatches(active_initial,setup.expected_volume)) { detail="active order initial volume differs from the requested volume"; return RECONCILE_ERROR; }
+      if(remaining_volume>setup.expected_volume+vol_tol) { detail="remaining "+remaining_source+" volume exceeds the requested volume"; return RECONCILE_ERROR; }
+      if(found_active_order && have_filled && !VolumeMatches(filled_volume+active_remaining,active_initial)) { detail="active order filled plus remaining volume disagrees with its initial volume"; return RECONCILE_ERROR; }
+      if(!found_active_order && hist_order_found && have_filled && !VolumeMatches(filled_volume+hist_remaining,hist_initial)) { detail="history order filled plus remaining volume disagrees with its initial volume"; return RECONCILE_ERROR; }
+   }
+   bool unresolved_history_state=(hist_order_found && (hist_pending_state || hist_partial));
 
    if(!history_ok) {
-      if(remaining_active) { detail="active order remains with remaining volume "+DoubleToString(remaining_volume,8)+"; order/deal history is unavailable"; return RECONCILE_PENDING; }
+      if(remaining_active) { detail="active order remains with remaining volume "+DoubleToString(remaining_volume,8)+" ("+remaining_source+"); order/deal history is unavailable"; return RECONCILE_PENDING; }
       if(found_position && expected_known && VolumeMatches(filled_volume,setup.expected_volume)) {
          detail="position filled volume matches the requested volume and SL/TP; no active order remains (order/deal history is unavailable)";
          return RECONCILE_CONFIRMED;
@@ -812,8 +821,8 @@ ENUM_RECONCILE_RESULT ReconcilePendingOrder(string &detail) {
    }
 
    if(remaining_active || unresolved_history_state) {
-      if(has_fill) detail="partial fill verified: filled="+DoubleToString(filled_volume,8)+" requested="+(expected_known?DoubleToString(setup.expected_volume,8):"unknown")+" remaining="+DoubleToString(remaining_volume,8)+"; no automatic retry will be sent";
-      else detail="placed/active order is awaiting fill: remaining="+DoubleToString(remaining_volume,8)+"; no automatic retry will be sent";
+      if(has_fill) detail="partial fill verified: filled="+DoubleToString(filled_volume,8)+" requested="+(expected_known?DoubleToString(setup.expected_volume,8):"unknown")+" remaining="+DoubleToString(remaining_volume,8)+" ("+remaining_source+"); no automatic retry will be sent";
+      else detail="placed/active order is awaiting fill: remaining="+DoubleToString(remaining_volume,8)+" ("+remaining_source+"); no automatic retry will be sent";
       return RECONCILE_PENDING;
    }
 
@@ -1174,49 +1183,73 @@ void ReleaseInstanceLock() {
 
 // ---- R6/R7: cross-magic detection and state archiving --------------------------
 
-bool WriteArchiveLine(int handle,string line) {
-   uint written=FileWriteString(handle,line+"\n");
-   return written>0;
-}
-
 string StateBasePrefix() {
    return "PS2."+IntegerToString(lock_login)+"."+IntegerToString(lock_server_hash)+"."+IntegerToString(lock_symbol_hash)+".";
 }
 
 string ArchiveFileName(string tag,long lock_id) {
-   return "PAS2_ARCH_"+tag+"_"+IntegerToString(lock_login)+"_"+IntegerToString(lock_server_hash)+"_"+IntegerToString(lock_symbol_hash)+"_"+IntegerToString(lock_magic)+"_"+IntegerToString(lock_id)+"_"+IntegerToString((long)TimeLocal())+".txt";
+   string stem="PAS2_ARCH_"+tag+"_"+IntegerToString(lock_login)+"_"+IntegerToString(lock_server_hash)+"_"+IntegerToString(lock_symbol_hash)+"_"+IntegerToString(lock_magic)+"_"+IntegerToString(lock_id)+"_"+IntegerToString((long)TimeLocal())+"_"+IntegerToString((long)GetTickCount());
+   string fname=stem+".txt";
+   int suffix=1;
+   while(FileIsExist(fname,FILE_COMMON)) { fname=stem+"_"+IntegerToString(suffix)+".txt"; suffix++; }
+   return fname;
+}
+
+bool WriteVerifiedArchive(string fname,string content,string &why) {
+   why="";
+   char bytes[];
+   int length=StringToCharArray(content,bytes,0,-1,CP_UTF8);
+   if(length>0 && bytes[length-1]==0) length--;
+   if(length<=0) { why="archive encoding returned no bytes"; return false; }
+   int h=FileOpen(fname,FILE_WRITE|FILE_BIN|FILE_COMMON);
+   if(h==INVALID_HANDLE) { why="could not open archive file for writing"; return false; }
+   uint written=FileWriteArray(h,bytes,0,length);
+   FileFlush(h);
+   FileClose(h);
+   if(written!=(uint)length) { why="archive write returned "+IntegerToString((long)written)+" of "+IntegerToString((long)length)+" bytes"; return false; }
+   int r=FileOpen(fname,FILE_READ|FILE_BIN|FILE_COMMON);
+   if(r==INVALID_HANDLE) { why="could not reopen archive file for verification"; return false; }
+   ulong file_size=FileSize(r);
+   char back[];
+   ArrayResize(back,length);
+   uint got=FileReadArray(r,back,0,length);
+   FileClose(r);
+   if(file_size!=(ulong)length) { why="archive file size mismatch after reopen"; return false; }
+   if(got!=(uint)length) { why="archive read-back returned "+IntegerToString((long)got)+" of "+IntegerToString((long)length)+" bytes"; return false; }
+   string verified=CharArrayToString(back,0,length,CP_UTF8);
+   if(verified!=content) { why="archive read-back content does not match snapshot"; return false; }
+   return true;
 }
 
 bool ArchiveCurrentState(long lock_id) {
    string fname=ArchiveFileName("STATE",lock_id);
-   int h=FileOpen(fname,FILE_WRITE|FILE_TXT|FILE_COMMON);
-   if(h==INVALID_HANDLE) { Print("PA-Sweep: CRITICAL: could not open state archive file ",fname," for writing; manual recovery aborted."); return false; }
-   bool ok=true;
-   ok=WriteArchiveLine(h,"PA-Sweep state archive; manual recovery; lock_id="+IntegerToString(lock_id)+"; login="+IntegerToString(lock_login)+"; server_hash="+IntegerToString(lock_server_hash)+"; symbol="+_Symbol+" ("+IntegerToString(lock_symbol_hash)+"); magic="+IntegerToString(InpMagic)+"; time="+TimeToString(TimeLocal(),TIME_DATE|TIME_SECONDS)) && ok;
+   string content="PA-Sweep state archive; manual recovery; lock_id="+IntegerToString(lock_id)+"; login="+IntegerToString(lock_login)+"; server_hash="+IntegerToString(lock_server_hash)+"; symbol="+_Symbol+" ("+IntegerToString(lock_symbol_hash)+"); magic="+IntegerToString(InpMagic)+"; time="+TimeToString(TimeLocal(),TIME_DATE|TIME_SECONDS)+"\n";
    string fields[]={"V","G","A","D","P","L","T","B","N","M","S","E","Q","Y","Z","U","O","C","R","X","K","J"};
    for(int s=0;s<2;s++) {
-      ok=WriteArchiveLine(h,"--- slot "+IntegerToString(s)+" ---") && ok;
+      content+="--- slot "+IntegerToString(s)+" ---\n";
       for(int i=0;i<ArraySize(fields);i++) {
          string key=SlotKey(s,fields[i]);
          bool present=GlobalVariableCheck(key);
-         string val=present?DoubleToString(GlobalVariableGet(key),8):"<absent>";
-         ok=WriteArchiveLine(h,key+"="+val) && ok;
+         string val=present?DoubleToString(GlobalVariableGet(key),17):"<absent>";
+         content+=key+"="+val+"\n";
       }
    }
-   ok=WriteArchiveLine(h,"--- peak equity ---") && ok;
+   content+="--- peak equity ---\n";
    bool hpresent=GlobalVariableCheck(StateKey("H"));
-   ok=WriteArchiveLine(h,StateKey("H")+"="+(hpresent?DoubleToString(GlobalVariableGet(StateKey("H")),8):"<absent>") ) && ok;
-   ok=WriteArchiveLine(h,"--- recovery lock ---") && ok;
+   content+=StateKey("H")+"="+(hpresent?DoubleToString(GlobalVariableGet(StateKey("H")),17):"<absent>")+"\n";
+   content+="--- recovery lock ---\n";
    string rkeys[4]; rkeys[0]=recovery_id_key; rkeys[1]=recovery_reason_key; rkeys[2]=recovery_time_key; rkeys[3]=recovery_signal_key;
    for(int i=0;i<4;i++) {
       bool present=GlobalVariableCheck(rkeys[i]);
-      string val=present?DoubleToString(GlobalVariableGet(rkeys[i]),8):"<absent>";
-      ok=WriteArchiveLine(h,rkeys[i]+"="+val) && ok;
+      string val=present?DoubleToString(GlobalVariableGet(rkeys[i]),17):"<absent>";
+      content+=rkeys[i]+"="+val+"\n";
    }
-   FileFlush(h);
-   FileClose(h);
-   if(!ok) { Print("PA-Sweep: CRITICAL: state archive write failed for ",fname,"; manual recovery aborted."); return false; }
-   Print("PA-Sweep: state evidence archived to terminal common Files folder: ",fname);
+   string why;
+   if(!WriteVerifiedArchive(fname,content,why)) {
+      Print("PA-Sweep: CRITICAL: state archive write/verification failed for ",fname,": ",why,"; manual recovery aborted.");
+      return false;
+   }
+   Print("PA-Sweep: state evidence archived and verified to terminal common Files folder: ",fname);
    return true;
 }
 
@@ -1240,36 +1273,9 @@ bool CollectForeignMagicEvidence(string &magics,int &key_count) {
    return key_count>0;
 }
 
-bool ArchiveForeignMagicState(string magics,long lock_id) {
-   string fname=ArchiveFileName("FOREIGN",lock_id);
-   int h=FileOpen(fname,FILE_WRITE|FILE_TXT|FILE_COMMON);
-   if(h==INVALID_HANDLE) { Print("PA-Sweep: CRITICAL: could not open foreign-magic archive file ",fname," for writing; manual recovery aborted."); return false; }
-   bool ok=true;
-   ok=WriteArchiveLine(h,"PA-Sweep foreign-magic state archive; lock_id="+IntegerToString(lock_id)+"; foreign_magics="+magics+"; symbol="+_Symbol+"; time="+TimeToString(TimeLocal(),TIME_DATE|TIME_SECONDS)) && ok;
+bool SnapshotForeignMagicState(string magics,string &names[],double &values[],string &why) {
+   why=""; ArrayResize(names,0); ArrayResize(values,0);
    string base=StateBasePrefix();
-   int total=GlobalVariablesTotal(); int written=0;
-   for(int i=0;i<total;i++) {
-      string name=GlobalVariableName(i);
-      if(StringFind(name,base)!=0) continue;
-      string rest=StringSubstr(name,StringLen(base));
-      int dot=StringFind(rest,".");
-      if(dot<=0) continue;
-      string magic_str=StringSubstr(rest,0,dot);
-      if(StringFind(","+magics+",",","+magic_str+",")<0) continue;
-      string val=GlobalVariableCheck(name)?DoubleToString(GlobalVariableGet(name),8):"<absent>";
-      ok=WriteArchiveLine(h,name+"="+val) && ok;
-      written++;
-   }
-   FileFlush(h);
-   FileClose(h);
-   if(!ok) { Print("PA-Sweep: CRITICAL: foreign-magic archive write failed for ",fname,"; manual recovery aborted."); return false; }
-   Print("PA-Sweep: foreign-magic state archived (",written," keys) to terminal common Files folder: ",fname);
-   return true;
-}
-
-bool DeleteForeignMagicState(string magics) {
-   string base=StateBasePrefix();
-   string names[]; ArrayResize(names,0);
    int total=GlobalVariablesTotal();
    for(int i=0;i<total;i++) {
       string name=GlobalVariableName(i);
@@ -1278,15 +1284,52 @@ bool DeleteForeignMagicState(string magics) {
       int dot=StringFind(rest,".");
       if(dot<=0) continue;
       string magic_str=StringSubstr(rest,0,dot);
+      long m=(long)StringToInteger(magic_str);
+      if(IntegerToString(m)!=magic_str) continue;
+      if(m==InpMagic) continue;
       if(StringFind(","+magics+",",","+magic_str+",")<0) continue;
-      int k=ArraySize(names); ArrayResize(names,k+1); names[k]=name;
+      if(!GlobalVariableCheck(name)) { why="foreign key disappeared during snapshot: "+name; return false; }
+      double value=GlobalVariableGet(name);
+      if(!MathIsValidNumber(value)) { why="foreign key has invalid numeric value: "+name; return false; }
+      int k=ArraySize(names); ArrayResize(names,k+1); ArrayResize(values,k+1);
+      names[k]=name; values[k]=value;
+   }
+   if(ArraySize(names)==0) { why="foreign evidence was reported but snapshot contains no keys"; return false; }
+   return true;
+}
+
+bool ArchiveForeignMagicState(string &names[],double &values[],string magics,long lock_id) {
+   string fname=ArchiveFileName("FOREIGN",lock_id);
+   string content="PA-Sweep foreign-magic state archive; lock_id="+IntegerToString(lock_id)+"; foreign_magics="+magics+"; symbol="+_Symbol+"; time="+TimeToString(TimeLocal(),TIME_DATE|TIME_SECONDS)+"; keys="+IntegerToString(ArraySize(names))+"\n";
+   for(int i=0;i<ArraySize(names);i++) content+=names[i]+"="+DoubleToString(values[i],17)+"\n";
+   string why;
+   if(!WriteVerifiedArchive(fname,content,why)) {
+      Print("PA-Sweep: CRITICAL: foreign-magic archive write/verification failed for ",fname,": ",why,"; manual recovery aborted. No foreign state was removed.");
+      return false;
+   }
+   Print("PA-Sweep: foreign-magic state archived and verified (",ArraySize(names)," keys) to terminal common Files folder: ",fname);
+   return true;
+}
+
+bool DeleteArchivedForeignMagicState(string &names[],double &values[],string &why) {
+   why="";
+   for(int i=0;i<ArraySize(names);i++) {
+      if(!GlobalVariableCheck(names[i])) { why="archived key is missing before deletion: "+names[i]; return false; }
+      double current=GlobalVariableGet(names[i]);
+      if(!MathIsValidNumber(current) || current!=values[i]) { why="archived key changed after snapshot: "+names[i]; return false; }
    }
    bool ok=true;
    for(int i=0;i<ArraySize(names);i++) if(!GlobalVariableDel(names[i])) ok=false;
    GlobalVariablesFlush();
-   if(!ok) Print("PA-Sweep: CRITICAL: could not remove all foreign-magic state keys; recovery lock kept.");
-   else Print("PA-Sweep: removed ",ArraySize(names)," archived foreign-magic state keys.");
-   return ok;
+   if(!ok) { Print("PA-Sweep: CRITICAL: could not remove all archived foreign-magic state keys; recovery lock kept."); return false; }
+   string remaining=""; int remaining_count=0;
+   if(CollectForeignMagicEvidence(remaining,remaining_count)) {
+      why="foreign-magic keys remain after deletion (magic(s)="+remaining+", keys="+IntegerToString(remaining_count)+")";
+      Print("PA-Sweep: CRITICAL: ",why,"; recovery lock kept.");
+      return false;
+   }
+   Print("PA-Sweep: removed ",ArraySize(names)," archived foreign-magic state keys after archive verification.");
+   return true;
 }
 
 bool InvalidateAllStateSlots() {
@@ -1352,13 +1395,19 @@ int OnInit() {
    if(CollectForeignMagicEvidence(foreign_magics,foreign_keys)) {
       if(manual_recovery && lock_reason==RECOVERY_REASON_MAGIC_NAMESPACE) {
          Print("PA-Sweep: manual recovery for MAGIC_NAMESPACE: found prior state under other magic(s)=",foreign_magics," (",foreign_keys," keys). Archiving and clearing that state.");
-         if(!ArchiveForeignMagicState(foreign_magics,lock_id)) {
-            Print("PA-Sweep: ERROR: foreign-magic state archiving failed; manual recovery stopped. Recovery lock kept and no foreign state was removed.");
+         string foreign_names[]; double foreign_values[]; string foreign_why="";
+         if(!SnapshotForeignMagicState(foreign_magics,foreign_names,foreign_values,foreign_why)) {
+            Print("PA-Sweep: ERROR: foreign-magic snapshot failed: ",foreign_why,"; manual recovery stopped. Recovery lock kept and no foreign state was removed.");
             ReleaseInstanceLock();
             return INIT_FAILED;
          }
-         if(!DeleteForeignMagicState(foreign_magics)) {
-            Print("PA-Sweep: ERROR: foreign-magic state could not be cleared after archiving; manual recovery stopped. Recovery lock kept.");
+         if(!ArchiveForeignMagicState(foreign_names,foreign_values,foreign_magics,lock_id)) {
+            Print("PA-Sweep: ERROR: foreign-magic state archiving or verification failed; manual recovery stopped. Recovery lock kept and no foreign state was removed.");
+            ReleaseInstanceLock();
+            return INIT_FAILED;
+         }
+         if(!DeleteArchivedForeignMagicState(foreign_names,foreign_values,foreign_why)) {
+            Print("PA-Sweep: ERROR: archived foreign-magic state could not be cleared: ",foreign_why,"; manual recovery stopped. Recovery lock kept.");
             ReleaseInstanceLock();
             return INIT_FAILED;
          }
@@ -1377,13 +1426,19 @@ int OnInit() {
    string load_detail="";
    bool corrupt_to_reset=false;
    long recovery_max_generation=0;
+   bool pre_valid0=false,pre_valid1=false;
+   long pre_g0=0,pre_g1=0;
    ENUM_STATE_LOAD_RESULT load_result=STATE_LOAD_NONE;
+   bool ignore_recovery_lock_evidence=(manual_recovery && lock_reason==RECOVERY_REASON_MAGIC_NAMESPACE);
    if(manual_recovery && lock_reason==RECOVERY_REASON_CORRUPT_STATE) {
       corrupt_to_reset=true;
-      recovery_max_generation=MaxValidSlotGeneration();
-      Print("PA-Sweep: manual recovery confirmed for CORRUPT_STATE. Corrupt slots were archived; the clean snapshot will use a generation above ",IntegerToString(recovery_max_generation),"; no old candle will be replayed.");
+      pre_valid0=ReadStateSlot(0,pre_g0,false);
+      pre_valid1=ReadStateSlot(1,pre_g1,false);
+      if(pre_valid0) recovery_max_generation=pre_g0;
+      if(pre_valid1 && pre_g1>recovery_max_generation) recovery_max_generation=pre_g1;
+      Print("PA-Sweep: manual recovery confirmed for CORRUPT_STATE. Corrupt slots were archived; pre-recovery valid generations: slot0=",(pre_valid0?IntegerToString(pre_g0):"invalid"),", slot1=",(pre_valid1?IntegerToString(pre_g1):"invalid"),". The clean snapshot will use a generation above ",IntegerToString(recovery_max_generation),"; no old candle will be replayed.");
    } else {
-      load_result=LoadSetupState(load_detail);
+      load_result=LoadSetupState(load_detail,ignore_recovery_lock_evidence);
       if(load_result==STATE_LOAD_CORRUPT) {
          if(manual_recovery) Print("PA-Sweep: manual recovery for UNRESOLVED_EXECUTION found corrupt state; a new CORRUPT_STATE recovery lock is required.");
          SetRecoveryLock(RECOVERY_REASON_CORRUPT_STATE,0);
@@ -1444,13 +1499,24 @@ int OnInit() {
          if(manual_recovery) { ReleaseInstanceLock(); return INIT_FAILED; }
       }
       if(corrupt_to_reset) {
-         long other_g=0; bool other_valid=ReadStateSlot(active_state_slot==0?1:0,other_g,false);
-         if(other_valid && other_g>=state_generation) {
-            Print("PA-Sweep: ERROR: recovered state generation ",IntegerToString(state_generation)," is not above existing valid generation ",IntegerToString(other_g),". Recovery lock kept.");
+         long new_gen=state_generation;
+         bool generation_ok=(new_gen>recovery_max_generation);
+         if(pre_valid0 && new_gen<=pre_g0) generation_ok=false;
+         if(pre_valid1 && new_gen<=pre_g1) generation_ok=false;
+         long chk_g0=0,chk_g1=0;
+         bool chk_v0=ReadStateSlot(0,chk_g0,false);
+         bool chk_v1=ReadStateSlot(1,chk_g1,false);
+         int selected_after=(chk_v1 && (!chk_v0 || chk_g1>chk_g0)?1:0);
+         bool selected_ok=(selected_after==active_state_slot);
+         if(active_state_slot==0) selected_ok=(selected_ok && chk_v0 && chk_g0==new_gen);
+         else if(active_state_slot==1) selected_ok=(selected_ok && chk_v1 && chk_g1==new_gen);
+         else selected_ok=false;
+         if(!generation_ok || !selected_ok) {
+            Print("PA-Sweep: ERROR: recovered generation verification failed. new=",IntegerToString(new_gen),", pre_valid0=",(pre_valid0?IntegerToString(pre_g0):"invalid"),", pre_valid1=",(pre_valid1?IntegerToString(pre_g1):"invalid"),", selected=",IntegerToString(selected_after),", active_slot=",IntegerToString(active_state_slot),". Recovery lock kept.");
             ReleaseInstanceLock();
             return INIT_FAILED;
          }
-         Print("PA-Sweep: manual recovery created a clean state snapshot at generation ",IntegerToString(state_generation)," (above every prior valid generation). Cursor=",TimeToString(last_processed_m15),", consumed floor=",TimeToString(last_consumed_signal));
+         Print("PA-Sweep: manual recovery created and verified a clean state snapshot at generation ",IntegerToString(new_gen)," (strictly above pre-recovery valid generations; slot ",IntegerToString(active_state_slot)," selected by the restart selection rule). Cursor=",TimeToString(last_processed_m15),", consumed floor=",TimeToString(last_consumed_signal));
       }
       state_ready=persistence_ready;
    } else {
