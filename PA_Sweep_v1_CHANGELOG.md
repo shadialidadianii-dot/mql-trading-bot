@@ -120,3 +120,36 @@ The trading strategy is unchanged. Entry logic, MSS logic, sweep detection, SL/T
 - Independent review found code-level defects. See `PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md` for details: H1 heartbeat write failure does not fail closed; `EventSetTimer` return is ignored; H3 missing state slots with existing state evidence can silently reset; manual recovery resets generation and can select an old valid slot; boolean flags are not strictly validated; changing `InpMagic` starts a new state namespace; corrupt slots are not archived during manual recovery.
 - No source code changes were made in this review step. Fixes require approval.
 - Runtime tests remain **NOT TESTED**. No claim is made that duplicate orders are impossible.
+
+---
+
+## Reliability Phase 1 Fixes — R1 to R8 (2026-12-18)
+
+### Scope
+
+This release implements the eight approved review findings R1–R8. Strategy and risk logic are unchanged: sweep detection, MSS conditions, entry/exit logic, SL/TP methodology, ATR calculations, risk percentages, position sizing, and all existing strategy inputs keep their previous values and behavior. No indicators or trading agents were added. R9, R10, and R11 were not implemented.
+
+### Fixes
+
+- **R1 — Heartbeat fail-closed:** `HeartbeatInstanceLock()` now stops trading if lock ownership cannot be confirmed or if the lease record cannot be written. It closes the lock handle, sets `instance_lock_held=false`, and sets `persistence_ready=false`, so `OnTick()` and `OnTimer()` stop trading and reconciliation for this session.
+- **R2 — Timer initialization check:** `OnInit()` checks the return value of `EventSetTimer()`. If the heartbeat timer cannot start, initialization releases the lock and indicator handle and returns `INIT_FAILED`.
+- **R3 — Missing state slots with evidence:** `LoadSetupState()` and `HasPriorStateEvidence()` treat missing state slots as `STATE_LOAD_CORRUPT` when prior evidence exists (peak-equity key `H`, legacy key, partial slot fields, or recovery-lock keys). A persistent `CORRUPT_STATE` recovery lock is set; no fresh state is created silently.
+- **R4 — Manual recovery generation:** `SaveSetupState()` now chooses the next generation above every existing valid slot generation. Manual `CORRUPT_STATE` recovery archives evidence, invalidates both slots, writes a clean snapshot above the maximum prior valid generation, and verifies the recovered generation is above the other slot. Restart therefore selects the recovered slot.
+- **R5 — Strict boolean validation:** `ReadStateSlot()` accepts `a` and `m` only when they are exactly `0.0` or `1.0`. Values such as `0.5` or `2` make the snapshot invalid.
+- **R6 — Cross-magic namespace guard:** `CollectForeignMagicEvidence()` scans Global Variables for the same account/server/symbol under another magic. If prior state, pending execution, or recovery keys exist, the EA sets a persistent `MAGIC_NAMESPACE` recovery lock (reason `3`) and returns `INIT_FAILED`. Manual recovery with that lock ID archives the foreign keys and clears them before continuing. Changing `InpMagic` cannot silently start a clean namespace.
+- **R7 — Archiving before recovery writes:** Before any manual recovery write, `ArchiveCurrentState()` writes both state slots, peak-equity key, and recovery-lock keys to a text file in the terminal common `Files` folder. `ArchiveForeignMagicState()` archives foreign-magic keys for R6 recovery. If archiving fails, manual recovery stops, the recovery lock is kept, and initialization returns `INIT_FAILED`. Corrupt/superseded state is not overwritten without an archive.
+- **R8 — Partial-fill and placed-order verification:** `PrepareAndSendOrder()` stores the requested volume, SL, and TP in new optional state slot fields `X`, `K`, and `J` (old snapshots without them remain valid). `DONE`, `DONE_PARTIAL`, and `PLACED` responses no longer finalize immediately. `ReconcilePendingOrder()` verifies actual filled volume, remaining active order volume, position presence, symbol, magic, direction, SL, and TP before confirming. Partial fills and placed orders stay `UNCERTAIN` until fully verified; no automatic retry is sent. Rejected/canceled orders with zero fill finalize without retry. Partial terminal fills are verified from the position/history order before finalizing. Unresolved execution still reaches `UNRESOLVED_EXECUTION` recovery lock at the deadline.
+
+### Compatibility and files
+
+- State snapshot format remains backward compatible: all prior slot keys `V,G,A,D,P,L,T,B,N,M,S,E,Q,Y,Z,U,O,C,R` are unchanged. Optional `X,K,J` fields are written by this version and validated when present.
+- Recovery reasons: existing `1` (`CORRUPT_STATE`) and `2` (`UNRESOLVED_EXECUTION`) are unchanged; `3` (`MAGIC_NAMESPACE`) is added for R6.
+- No strategy input, default, or parameter was changed.
+- Source: `PA_Sweep_v1.mq5`, 89,560 bytes, 1,521 lines. SHA-256: `74d7bcb068489ed16afa4941e243089fabcd3daaa76de73ede0bce608b2e8390`.
+
+### Validation
+
+- MetaEditor compile of the final source: **0 errors, 0 warnings**, `Result: 0 errors, 0 warnings, 4927 msec elapsed, cpu='X64 Regular'`.
+- `PA_Sweep_v1.ex5` was rebuilt locally from the final source with MetaEditor (143,688 bytes, SHA-256 `f4295df45efaf2d6eee5c59da23f9266ac1e5e9842841bd2db47e93f9dc1534f`).
+- Runtime, demo, broker, multi-instance, timeout, partial-fill, and restart tests: **NOT TESTED** in this environment. See `PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md` and `PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md`.
+- Live trading remains disabled by default (`InpEnableTrading=false`). No claim is made that duplicate orders are impossible.

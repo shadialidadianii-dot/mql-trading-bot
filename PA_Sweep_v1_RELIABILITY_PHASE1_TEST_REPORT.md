@@ -137,3 +137,55 @@ No interactive terminal/broker session was available in this environment. None o
 
 13. Run multi-instance, simultaneous start/stop, timeout, disconnect, delayed response, terminal restart, corrupt slots, manual recovery, and duplicate-order tests on a demo account. Do not start live trading.
 14. Do not start the Multi-Agent Trading System until Phase 1 fixes and demo tests are approved.
+
+## 7. R1–R8 implementation review (2026-12-18)
+
+Source: `PA_Sweep_v1.mq5`, 89,560 bytes, 1,521 lines.
+Source SHA-256: `74d7bcb068489ed16afa4941e243089fabcd3daaa76de73ede0bce608b2e8390`.
+Local Git blob SHA: `ca6322e879c1de53c06ebb3ab75c08044f26f04e`.
+Backup before edits: `PA_Sweep_v1_phase1_backup.mq5` (SHA-256 `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232ab`).
+
+### Build
+
+| Check | Result | Detail |
+|---|---|---|
+| MetaEditor compile | **PASS** | `Result: 0 errors, 0 warnings, 4927 msec elapsed, cpu='X64 Regular'` |
+| Rebuilt `.ex5` | **PASS (local)** | `PA_Sweep_v1.ex5` generated locally by MetaEditor: 143,688 bytes, SHA-256 `f4295df45efaf2d6eee5c59da23f9266ac1e5e9842841bd2db47e93f9dc1534f` |
+| Strategy and risk logic | **PASS (static diff)** | No strategy calculation changed; only reliability/state/execution-verification code and zeroing of new expected-execution fields changed. |
+
+### Runtime test results (required list)
+
+No interactive terminal, demo account, or broker session was available. All runtime tests are **NOT TESTED**. Static evidence is not a runtime result.
+
+| Test | Status | Static evidence (not runtime) |
+|---|---|---|
+| Heartbeat write failure | **NOT TESTED** | R1 closes lock handle, sets `instance_lock_held=false` and `persistence_ready=false` on parse/ownership/write failure. |
+| Timer initialization failure | **NOT TESTED** | R2 checks `EventSetTimer()` and returns `INIT_FAILED` after releasing lock and ATR handle. |
+| Missing state slots with previous evidence | **NOT TESTED** | R3 returns `STATE_LOAD_CORRUPT` and sets `CORRUPT_STATE` lock when prior evidence exists. |
+| Manual recovery followed by terminal restart | **NOT TESTED** | R4 archives, invalidates slots, writes generation above max valid, verifies other slot lower. |
+| Invalid boolean values (0.5, 2) | **NOT TESTED** | R5 `ReadStateSlot()` requires exact `0.0` or `1.0` for `a` and `m`. |
+| Magic-number changes with existing state | **NOT TESTED** | R6 sets `MAGIC_NAMESPACE` lock and fails init when other-magic keys exist. |
+| Archive write failure | **NOT TESTED** | R7 stops recovery and keeps lock if archive open/write fails. |
+| Partial fills | **NOT TESTED** | R8 verifies filled volume, remaining order, position, symbol, magic, SL/TP; stays pending until verified. |
+| Placed orders | **NOT TESTED** | R8 verifies active order fields and stays pending while unfilled. |
+| Full fills | **NOT TESTED** | R8 verifies filled volume and position/order SL/TP before finalizing. |
+| Unresolved broker execution | **NOT TESTED** | No retry; deadline sets `UNRESOLVED_EXECUTION` lock. |
+| Restart during uncertain execution | **NOT TESTED** | Restores as `UNCERTAIN`; reconciliation continues without resend. |
+
+### Updated findings status
+
+| Finding | Previous status | New status |
+|---|---|---|
+| R1 heartbeat write failure fail-closed | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R2 timer failure handled | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R3 missing slots with prior evidence | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R4 manual recovery generation | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R5 strict boolean validation | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R6 magic namespace guard | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R7 archive before manual recovery overwrite | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R8 partial-fill/placed-order verification | FAIL | Implemented (static); runtime **NOT TESTED** |
+| R9 `TimeLocal()` lease clock | Open | Not in scope; remains open |
+| R10 local `CTrade` rejection handling | Open | Not in scope; remains open |
+| R11 history failure vs state-save failure | Open | Not in scope; remains open |
+
+See `PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md` for full fix details, diff summary, remaining risks, and the demo testing plan.
