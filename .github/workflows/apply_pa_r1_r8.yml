@@ -1,0 +1,36 @@
+name: Apply R1-R8 files
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply_pa_r1_r8.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Reconstruct and verify files
+        run: |
+          set -euo pipefail
+          cat pa_r1r8_src.part* | gzip -dc > PA_Sweep_v1.mq5
+          cat pa_r1r8_chg.part* | gzip -dc > PA_Sweep_v1_CHANGELOG.md
+          cat pa_r1r8_rst.part* | gzip -dc > PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md
+          cat pa_r1r8_imp.part* | gzip -dc > PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md
+          echo '74d7bcb068489ed16afa4941e243089fabcd3daaa76de73ede0bce608b2e8390  PA_Sweep_v1.mq5' | sha256sum -c -
+          test "$(stat -c%s PA_Sweep_v1.mq5)" = "89560"
+          wc -l PA_Sweep_v1.mq5
+      - name: Commit reconstructed files
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git rm -f pa_r1r8_*.part*
+          git add PA_Sweep_v1.mq5 PA_Sweep_v1_CHANGELOG.md PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md PA_Sweep_v1_R1_R8_IMPLEMENTATION_REPORT.md
+          git commit -m 'Apply approved Phase 1 reliability fixes R1-R8'
+          git push origin HEAD:main
