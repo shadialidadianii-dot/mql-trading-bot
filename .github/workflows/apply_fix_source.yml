@@ -1,0 +1,26 @@
+name: Apply correction source
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply_fix_source.yml']
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Rebuild, verify, and commit
+        run: |
+          cat .tmp/fixsrc_00 .tmp/fixsrc_01 .tmp/fixsrc_02 .tmp/fixsrc_03 .tmp/fixsrc_04 | gzip -dc > PA_Sweep_v1.mq5
+          echo "c231ac52f118196908ec4e65228b3dbe7a63285880857f0010113aa4259cdc30  PA_Sweep_v1.mq5" | sha256sum -c -
+          test "$(wc -c < PA_Sweep_v1.mq5)" -eq 94789
+          git rm -r .tmp
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PA_Sweep_v1.mq5
+          git commit -m "fix: apply FIX-1 to FIX-6 reliability audit corrections"
+          git push origin HEAD:main
