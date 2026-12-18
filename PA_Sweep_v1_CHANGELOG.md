@@ -109,3 +109,14 @@ The trading strategy is unchanged. Entry logic, MSS logic, sweep detection, SL/T
 - MetaEditor compilation: **0 errors, 0 warnings** (see test report).
 - Runtime, Strategy Tester, multi-instance, timeout, restart, and broker tests: **NOT TESTED** in this environment. See `PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md`.
 - Live trading remains disabled by default (`InpEnableTrading=false`).
+
+---
+
+## Repository integration and independent review (2026-12-18)
+
+- The modified `PA_Sweep_v1.mq5` was uploaded to `main` in commit `ced080a58ec33ebfcfbb106d278a5fac63d0f2d0`. GitHub blob SHA: `514963c858672eac6f4a2876985c864cb55cc2ee`. SHA-256: `0eee7a96ebf9f26ab15d833f7f18e3ef3c16ac54f1f087cd3c0f8aa2123232ab`. Size: 65,267 bytes, 1,094 lines.
+- Temporary transfer files were removed in commit `8bad61bffbbbb2553c87e523415531d42276dd4d`.
+- MetaEditor compile of the committed source: **0 errors, 0 warnings**.
+- Independent review found code-level defects. See `PA_Sweep_v1_RELIABILITY_PHASE1_TEST_REPORT.md` for details: H1 heartbeat write failure does not fail closed; `EventSetTimer` return is ignored; H3 missing state slots with existing state evidence can silently reset; manual recovery resets generation and can select an old valid slot; boolean flags are not strictly validated; changing `InpMagic` starts a new state namespace; corrupt slots are not archived during manual recovery.
+- No source code changes were made in this review step. Fixes require approval.
+- Runtime tests remain **NOT TESTED**. No claim is made that duplicate orders are impossible.
